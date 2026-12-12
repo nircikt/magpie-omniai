@@ -42,5 +42,12 @@
 ## NEXT
 实现 v0.2.0 补丁：usage-key + checkin + tools + SSE 行状态机 + usage inflight/abort + capability family + catalog last-good + headers/error body + CI/docs/tests。验收：全测试绿、check 绿、release verify 绿、装机后 provider test + 网关/key usage/checkin 状态验证。
 
+## STATUS — COMPLETE (2026-12-13)
+- 实现并发布 v0.2.0：99 tests / 217 checks 全绿。
+- 发布门：`git tag v0.2.0` → commit `1a0140153f70dcacf633923152c69c2f39f87908`，GitHub Release 已发布。
+- 装机：`github:nircikt/magpie-omniai#1a0140153f70dcacf633923152c69c2f39f87908` 0.2.0，provider on，9 个工具注册。
+- 真机：`magpie provider test omniai` responses ✓；网关非流式 + 流式均通；`magpie quota refresh omniai` 读到余额 1759.97 left。
+- 验证脚本：除工作树有任务账本提交外，tag/release/version/install/provider 全 ok；账本提交后工作树干净。
+
 ## EVIDENCE_LOG
 `D:\DSH NEXT\Harness\workspace\default-workspace\magpie-omniai\MISSION-EVENTS.jsonl`（append-only）
