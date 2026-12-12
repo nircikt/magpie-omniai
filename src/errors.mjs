@@ -1,0 +1,152 @@
+// 错误层 —— Sub2API 网关/用户面的错误归一集中在这里
+//
+// 事实（源码 Wei-Shaw/sub2api + 站点实测）：
+//   - 网关 /v1 错误是 OpenAI/Anthropic 原生信封：{error:{type,code,message,param?}}，无 code/message/data 外壳
+//   - 用户面 /api/v1 错误是 {code:<HTTP码或字符串>,message,reason?}；无 token 时 "UNAUTHORIZED"，伪 JWT 时 "INVALID_TOKEN"
+//   - 网关 401 码：API_KEY_REQUIRED / INVALID_API_KEY / API_KEY_DISABLED / USER_INACTIVE / USER_NOT_FOUND
+//   - 403 码：ACCESS_DENIED / GROUP_DELETED / GROUP_DISABLED / GROUP_NOT_ALLOWED / SUBSCRIPTION_*
+//            / API_KEY_EXPIRED / INSUFFICIENT_BALANCE
+//   - 429 码：INVALID_AUTH_RATE_LIMITED / USAGE_LIMIT_EXCEEDED / API_KEY_QUOTA_EXHAUSTED
+//            / rate_limit_exceeded / gateway_queue_full / gateway_concurrency_limit
+//   - 503 码：API_KEY_AUTH_OVERLOADED / billing_service_error
+//   - 模型不存在：404 {error:{type:"invalid_request_error",code:"model_not_found"}}
+//
+// 铁律：静态 Key 的 401 只代表「Key 失效/被禁用」，不代表站点账号过期；
+//       但本插件的登录态就是这把 Key，所以对宿主表现为 signIn:expired（重新登录=换 Key）。
+
+export const CODES = {
+  signInRequired: "sign_in_required",
+  sessionExpired: "session_expired",
+  rateLimited: "rate_limited",
+  modelUnavailable: "model_unavailable",
+  forbidden: "forbidden",
+  upstream: "upstream_error",
+  invalidRequest: "invalid_request",
+  requestCancelled: "request_cancelled",
+}
+
+// O9：Retry-After 鲁棒解析——数字秒透传封顶 60；非数字才试 HTTP-date；缺失/0/负/非法回退 60
+export function retryAfterSeconds(value, nowMs = Date.now()) {
+  const s = String(value ?? "").trim()
+  if (s !== "") {
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s)
+      if (n > 0) return Math.min(60, Math.max(1, Math.round(n)))
+    } else if (/[A-Za-z]{3}/.test(s)) {
+      const t = Date.parse(s)
+      if (Number.isFinite(t)) {
+        const sec = Math.ceil((t - nowMs) / 1000)
+        if (sec > 0) return Math.min(60, Math.max(1, sec))
+      }
+    }
+  }
+  return 60
+}
+
+export class ApiError extends Error {
+  constructor(status, code, message, extra = {}) {
+    super(message || code)
+    this.status = status
+    this.code = code
+    Object.assign(this, extra)
+  }
+}
+
+// OpenAI 形状错误体（loader.fetch 失败时返回）
+export function errorResponse(status, code, message, headers = {}) {
+  const safe = status >= 400 && status < 600 ? status : 502
+  return new Response(
+    JSON.stringify({ error: { message: message || code, type: "api_error", code, status: safe } }),
+    { status: safe, headers: { "content-type": "application/json", ...headers } },
+  )
+}
+
+export function errorResponseOf(error) {
+  const headers = {}
+  if (error.retryAfter) headers["retry-after"] = String(error.retryAfter)
+  if (error.signIn === "expired") headers["x-magpie-sign-in"] = "expired"
+  if (error.signIn === "kept") headers["x-magpie-sign-in"] = "kept"
+  return errorResponse(error.status, error.code, error.message, headers)
+}
+
+const AUTH_FAIL = new Set([
+  "API_KEY_REQUIRED", "INVALID_API_KEY", "API_KEY_DISABLED", "USER_INACTIVE", "USER_NOT_FOUND",
+  "API_KEY_EXPIRED", "UNAUTHORIZED", "INVALID_TOKEN", "session_expired", "invalid_api_key",
+])
+const RATE_CODES = new Set([
+  "INVALID_AUTH_RATE_LIMITED", "USAGE_LIMIT_EXCEEDED", "API_KEY_QUOTA_EXHAUSTED",
+  "rate_limit_exceeded", "gateway_queue_full", "gateway_concurrency_limit",
+  "rate_limit_error", "insufficient_quota",
+])
+const BALANCE_CODES = new Set(["INSUFFICIENT_BALANCE", "SUBSCRIPTION_NOT_FOUND", "SUBSCRIPTION_INVALID"])
+const TRANSIENT_CODES = new Set(["API_KEY_AUTH_OVERLOADED", "billing_service_error"])
+const MODEL_TEXT = /model\s+"?[^"]+"?\s+does not exist|not available for this group|model[_ ]not[_ ]found|模型不存在|模型不可用|unsupported model|model not supported/i
+
+// 把上游 code 映射到 HTTP 状态（SSE 里的 event:error 也需要它，因为那里没有 HTTP 状态）
+export function statusForCode(code, fallback = 0) {
+  const c = String(code ?? "")
+  if (AUTH_FAIL.has(c)) return 401
+  if (RATE_CODES.has(c) || BALANCE_CODES.has(c)) return 429
+  if (c === "model_not_found" || /model_not_found/i.test(c)) return 404
+  if (c === "ACCESS_DENIED" || /^GROUP_/.test(c)) return 403
+  if (TRANSIENT_CODES.has(c)) return 503
+  if (/rate_limit/i.test(c)) return 429
+  return fallback
+}
+
+// 脱敏：上游文案可能回显 Key / Bearer / JWT / 密码片段，进 GUI 或日志前必须洗一遍
+export function redact(text) {
+  return String(text ?? "")
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, "sk-***")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi, "Bearer ***")
+    .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g, "***JWT***")
+    .replace(/("?password"?\s*[:=]\s*)"[^"]*"/gi, "$1\"***\"")
+    .slice(0, 600)
+}
+
+// 先模型级、再认证、再额度/限流、再服务端
+export function asApiError(status, payload, { retryAfter } = {}) {
+  const errObj = payload && typeof payload.error === "object" && payload.error ? payload.error : null
+  const code = String(
+    (errObj && (errObj.code ?? errObj.type)) ?? payload?.code ?? payload?.error_code ?? "",
+  )
+  const msg = redact(
+    (errObj && errObj.message) ?? payload?.message ?? payload?.error_msg ?? (typeof payload?.error === "string" ? payload.error : "") ?? "",
+  )
+  const text = `${code} ${msg}`
+
+  // 认证失败必须是第一判据：401 的错误文案里偶尔也带 "model ... not available"，
+  // 若先判模型级，会把失效 Key 当成模型问题 → 账号不换号、无限 401。
+  if (status === 401 || (AUTH_FAIL.has(code) && status !== 404)) {
+    return new ApiError(401, CODES.sessionExpired, msg || "API Key 已失效，请重新登录 OmniAI", { signIn: "expired" })
+  }
+
+  if ((status === 404 || status === 0 || status === 200) && MODEL_TEXT.test(text)) {
+    return new ApiError(404, CODES.modelUnavailable, msg || "模型不可用")
+  }
+
+  if (BALANCE_CODES.has(code)) {
+    return new ApiError(429, CODES.rateLimited, msg || "订阅额度或余额不足", { retryAfter: retryAfter ?? 60 })
+  }
+  if (status === 429 || RATE_CODES.has(code)) {
+    return new ApiError(429, CODES.rateLimited, msg || "上游限流", { retryAfter: retryAfter ?? 60 })
+  }
+  if (status === 403) {
+    // 403 是 Key/分组/订阅的状态错误：保留状态码，不标账号过期（换 Key 才有意义）
+    return new ApiError(403, code || CODES.forbidden, msg || "无权访问该模型", { signIn: "kept" })
+  }
+  if (TRANSIENT_CODES.has(code) || status === 503) {
+    return new ApiError(503, CODES.upstream, msg || "上游暂时不可用", { signIn: "kept" })
+  }
+  if (status >= 500) return new ApiError(status, CODES.upstream, msg || "上游错误")
+  if (status === 400) return new ApiError(400, CODES.invalidRequest, msg || "请求无效")
+  if (status > 0) return new ApiError(status, code || CODES.invalidRequest, msg || "请求失败")
+  // 无 HTTP 状态（SSE error 帧）：按 code 推断
+  const mapped = statusForCode(code, 502)
+  if (mapped === 401) return new ApiError(401, CODES.sessionExpired, msg || "API Key 已失效", { signIn: "expired" })
+  if (mapped === 429) return new ApiError(429, CODES.rateLimited, msg || "上游限流", { retryAfter: retryAfter ?? 60 })
+  if (mapped === 404) return new ApiError(404, CODES.modelUnavailable, msg || "模型不可用")
+  if (mapped === 403) return new ApiError(403, code || CODES.forbidden, msg || "无权访问", { signIn: "kept" })
+  if (mapped === 503) return new ApiError(503, CODES.upstream, msg || "上游暂时不可用", { signIn: "kept" })
+  return new ApiError(502, code || CODES.upstream, msg || "上游错误")
+}

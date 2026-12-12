@@ -1,0 +1,37 @@
+{
+  "name": "magpie-omniai",
+  "version": "0.1.0",
+  "description": "OmniAI (Sub2API) provider for magpie — reverse proxy for https://sub.omniai.cc/v1",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "engines": { "node": ">=20" },
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/nircikt/magpie-omniai.git" },
+  "homepage": "https://github.com/nircikt/magpie-omniai#readme",
+  "bugs": { "url": "https://github.com/nircikt/magpie-omniai/issues" },
+  "files": [
+    "index.mjs",
+    "src",
+    "scripts/check.mjs",
+    "tests",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/catalog.test.mjs tests/errors.test.mjs tests/plugin.test.mjs tests/relay.test.mjs",
+    "check": "node scripts/check.mjs"
+  },
+  "magpie": {
+    "name": "OmniAI",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMjgiIGhlaWdodD0iMTI4IiB2aWV3Qm94PSIwIDAgMTI4IDEyOCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMGVhNWU5Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjNmQyOGQ5Ii8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjEyOCIgaGVpZ2h0PSIxMjgiIHJ4PSIyOCIgZmlsbD0idXJsKCNnKSIvPjx0ZXh0IHg9IjY0IiB5PSI4MiIgZm9udC1mYW1pbHk9IlNlZ29lIFVJLCBBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSI1MiIgZm9udC13ZWlnaHQ9IjcwMCIgdGV4dC1hbmNob3I9Im1pZGRsZSIgZmlsbD0iI2ZmZmZmZiI+T0E8L3RleHQ+PC9zdmc+",
+    "providers": {
+      "omniai": {
+        "id": "omniai",
+        "name": "OmniAI",
+        "website": "https://sub.omniai.cc"
+      }
+    },
+    "maxConcurrency": 2
+  }
+}
