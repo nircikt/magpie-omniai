@@ -23,6 +23,7 @@ export const CODES = {
   upstream: "upstream_error",
   invalidRequest: "invalid_request",
   requestCancelled: "request_cancelled",
+  protocolMismatch: "protocol_mismatch",
 }
 
 // O9：Retry-After 鲁棒解析——数字秒透传封顶 60；非数字才试 HTTP-date；缺失/0/负/非法回退 60
@@ -80,6 +81,8 @@ const RATE_CODES = new Set([
 ])
 const BALANCE_CODES = new Set(["INSUFFICIENT_BALANCE", "SUBSCRIPTION_NOT_FOUND", "SUBSCRIPTION_INVALID"])
 const TRANSIENT_CODES = new Set(["API_KEY_AUTH_OVERLOADED", "billing_service_error"])
+// 站点停用旧协议：说明插件/客户端用错了接口族（Responses vs Chat Completions），不是用户请求有错
+const PROTOCOL_CODES = new Set(["chat_completions_disabled", "responses_disabled", "messages_disabled"])
 const MODEL_TEXT = /model\s+"?[^"]+"?\s+does not exist|not available for this group|model[_ ]not[_ ]found|模型不存在|模型不可用|unsupported model|model not supported/i
 
 // 把上游 code 映射到 HTTP 状态（SSE 里的 event:error 也需要它，因为那里没有 HTTP 状态）
@@ -90,6 +93,7 @@ export function statusForCode(code, fallback = 0) {
   if (c === "model_not_found" || /model_not_found/i.test(c)) return 404
   if (c === "ACCESS_DENIED" || /^GROUP_/.test(c)) return 403
   if (TRANSIENT_CODES.has(c)) return 503
+  if (PROTOCOL_CODES.has(c)) return 400
   if (/rate_limit/i.test(c)) return 429
   return fallback
 }
@@ -121,8 +125,13 @@ export function asApiError(status, payload, { retryAfter } = {}) {
     return new ApiError(401, CODES.sessionExpired, msg || "API Key 已失效，请重新登录 OmniAI", { signIn: "expired" })
   }
 
-  if ((status === 404 || status === 0 || status === 200) && MODEL_TEXT.test(text)) {
-    return new ApiError(404, CODES.modelUnavailable, msg || "模型不可用")
+  if (status === 404 || status === 0 || status === 200) {
+    if (MODEL_TEXT.test(text)) return new ApiError(404, CODES.modelUnavailable, msg || "模型不可用")
+  }
+
+  // 协议族用错（站点只留 Responses）：原样透出上游指引，别让用户看到笼统 "请求无效"
+  if (PROTOCOL_CODES.has(code)) {
+    return new ApiError(400, CODES.protocolMismatch, msg || "站点已停用该协议，请改用 Responses API")
   }
 
   if (BALANCE_CODES.has(code)) {

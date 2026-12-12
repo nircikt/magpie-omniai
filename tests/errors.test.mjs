@@ -90,3 +90,13 @@ test("错误文案脱敏：Key/Bearer/JWT/密码片段不外泄", async () => {
   assert.ok(!clean.includes("eyJhbGciOiJIUzI1NiJ9"))
   assert.ok(!clean.includes("hunter2"))
 })
+test("站点停用 chat/completions（chat_completions_disabled）→ 400 protocol_mismatch，文案保留上游指引", () => {
+  const e = asApiError(400, { error: { code: "chat_completions_disabled", message: "本站已停用 /v1/chat/completions 接口，请改用 /v1/responses（Responses API）", type: "invalid_request_error" } })
+  assert.equal(e.status, 400)
+  assert.equal(e.code, CODES.protocolMismatch)
+  assert.match(e.message, /\/v1\/responses/)
+})
+
+test("协议码无 HTTP 状态时（SSE 帧）也按 400 推断，不落 502", () => {
+  assert.equal(statusForCode("chat_completions_disabled"), 400)
+})

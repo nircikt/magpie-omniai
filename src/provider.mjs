@@ -13,7 +13,14 @@ export const PROVIDER_NAME = "OmniAI"     // 只影响本插件显示名，不�
 export const SITE = "https://sub.omniai.cc"
 export const BASE = `${SITE}/v1`
 export const API = `${SITE}/api/v1`        // 用户面（JWT）
-export const SDK = "@ai-sdk/openai-compatible"
+// 协议：站点 2026-12-13 起 **停用 /v1/chat/completions**，只留 Responses API。
+//   实测（真 Key）：POST /v1/chat/completions → 400 {code:"chat_completions_disabled",
+//   message:"本站已停用 /v1/chat/completions 接口，请改用 /v1/responses（Responses API）…"}
+//                  POST /v1/responses → 200（非流式 JSON / stream:true 的 SSE 都通）
+//                  POST /v1/messages  → 403 "This group does not allow /v1/messages dispatch"
+//   所以 provider 必须声明 @ai-sdk/openai（SDK 打 {BASE}/responses），
+//   用 @ai-sdk/openai-compatible 会打 {BASE}/chat/completions，全部 400。
+export const SDK = "@ai-sdk/openai"
 // 图标单一真源：package.json 的 magpie.icon（必须是合法 XML 的 SVG data URI）
 export const ICON = createRequire(import.meta.url)("../package.json").magpie.icon
 

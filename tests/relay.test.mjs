@@ -162,3 +162,53 @@ test("SSE 首帧正常、第二个事件才是 error → 流以错误收尾（�
   assert.equal(res.status, 200)          // 头已经发出，改不了状态
   await assert.rejects(() => res.text()) // 但正文必须以错误结束，不能静默当回答
 })
+
+// ---- Responses API 协议族（站点 2026-12-13 停用 chat/completions，只留 /v1/responses）----
+
+test("宿主 /v1/responses 原样打到站点的 /v1/responses（不重复拼 v1、body 不动）", async () => {
+  let seen = null
+  const relay = relayWith(async (url, init) => {
+    seen = { url: String(url), body: init.body }
+    return json({ object: "response", status: "completed", output: [] })
+  })
+  const body = JSON.stringify({ model: "gpt-6.1-sol", input: "hi", stream: false })
+  const res = await relay("http://127.0.0.1:3425/v1/responses", { method: "POST", body })
+  assert.equal(seen.url, "https://sub.omniai.cc/v1/responses")
+  assert.equal(seen.body, body)
+  assert.equal(res.status, 200)
+})
+
+test("Responses 首帧 event: response.failed → 归一为错误，不当正文下发", async () => {
+  const chunks = [
+    "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}}\n\n",
+  ]
+  const relay = createRelay({
+    fetchImpl: async () => sse(chunks),
+    getAuth: async () => ({ type: "api", key: "sk-resp-0001" }),
+    tokenOf: (a) => a.key,
+    baseURL: "https://sub.omniai.cc/v1",
+  })
+  const res = await relay("https://sub.omniai.cc/v1/responses", { method: "POST", body: "{}" })
+  assert.equal(res.status, 429)
+  assert.equal(res.headers.get("retry-after"), "60")
+  const payload = await res.json()
+  assert.equal(payload.error.code, "rate_limited")
+})
+
+test("Responses 正常帧（in_progress / completed）绝不能被当成错误帧", async () => {
+  const chunks = [
+    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"status\":\"in_progress\"}}\n\n",
+    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\"}}\n\n",
+  ]
+  const relay = createRelay({
+    fetchImpl: async () => sse(chunks),
+    getAuth: async () => ({ type: "api", key: "sk-resp-0002" }),
+    tokenOf: (a) => a.key,
+    baseURL: "https://sub.omniai.cc/v1",
+  })
+  const res = await relay("https://sub.omniai.cc/v1/responses", { method: "POST", body: "{}" })
+  assert.equal(res.status, 200)
+  const text = await res.text()
+  assert.match(text, /response\.completed/)
+})

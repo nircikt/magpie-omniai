@@ -6,7 +6,7 @@
 
 | 项 | 事实 |
 |---|---|
-| 网关 | `https://sub.omniai.cc/v1`，OpenAI 兼容（`/v1/models`、`/v1/chat/completions`、`/v1/messages`、`/v1/responses`） |
+| 网关 | `https://sub.omniai.cc/v1`，**只走 Responses API**：`/v1/models`、`/v1/responses`（`/v1/chat/completions` 已停用，`/v1/messages` 该分组 403） |
 | 鉴权 | `Authorization: Bearer sk-…`（站点默认 `sk-` + 64 hex；站点自定义 Key 要求 ≥16 位（插件按 ≥8 字符放行，兼容代理改写）） |
 | 用户面 API | `https://sub.omniai.cc/api/v1`，JWT + 信封 `{code:0,message,data}` |
 | 注册 | **必须邀请码**（`settings/public`: `invitation_code_enabled=true`），无验证码 |
@@ -70,10 +70,12 @@ magpie provider on omniai           # 登录后才会出现这个 provider，顺
 - Key 的并发上限由站点分组决定，插件 `maxConcurrency=2`。
 - 上下文长度未知：magpie 不提前压缩，超长请求由站点返回 400。
 - `/v1/models` 只在该 Key 的分组内可见；换 Key/换组后目录会变化（10 分钟内可能仍是旧缓存）。
+- **协议只有 Responses**：站点 2026-12-13 实测 `POST /v1/chat/completions` → 400 `chat_completions_disabled`，`POST /v1/messages` → 403。插件据此把 provider 的 `npm` 声明为 `@ai-sdk/openai`（SDK 打 `{base}/responses`）；若你把 provider 改成 chat 兼容族，所有请求都会 400，这不是模型问题。
+- 站点的 SSE 事件是 Responses 风格（`response.created` / `response.output_text.delta` / `response.completed`），错误以 `event: response.failed` 或 `event: error` 下发，插件两种都识别并归一成真实状态码。
 
 ## 开发
 
 ```powershell
-node --test tests/*.test.mjs   # 49 项，零联网（stub fetch）
+node --test tests/*.test.mjs   # 55 项，零联网（stub fetch）
 node scripts/check.mjs         # 121 项契约/编码/运行时行为自检
 ```

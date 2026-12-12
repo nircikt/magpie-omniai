@@ -44,6 +44,10 @@ async function sniffJson(res) {
 }
 
 // 解析已收完的 SSE 事件块，找错误帧
+// 两套协议都要认：
+//   · Chat Completions：`event: error` + data {error:{...}}（旧接口，站点已停用但仍做护栏）
+//   · Responses：`event: response.failed` + data {type:"response.failed",response:{error:{...}}}
+//                以及 `event: error` + data {type:"error",error:{...}} / {code,message}
 function errorFromSseBlock(block) {
   const lines = block.split(/\r?\n/)
   let eventName = ""
@@ -55,11 +59,24 @@ function errorFromSseBlock(block) {
   const raw = dataLines.join("\n")
   let payload = null
   try { payload = JSON.parse(raw) } catch { payload = null }
-  const isErrorEvent = /^error$/i.test(eventName)
-  const hasError = !!(payload && typeof payload === "object" && payload.error)
-  if (!isErrorEvent && !hasError) return null
-  if (payload && (payload.choices || payload.delta)) return null    // 有正文就不是错误帧
-  return payload ?? { error: { message: raw.slice(0, 400), code: "stream_error" } }
+  const type = String(payload?.type ?? "")
+  const isErrorEvent = /^error$/i.test(eventName) || /^error$/i.test(type)
+  const isFailedEvent = /^response\.failed$/i.test(eventName) || type === "response.failed"
+  // Responses 把错误藏在 payload.response.error 里
+  const nested = payload && typeof payload === "object" ? (payload.response?.error ?? payload.error ?? null) : null
+  const hasError = !!(nested && typeof nested === "object")
+  if (!isErrorEvent && !isFailedEvent && !hasError) return null
+  // 有正文的帧就不是错误帧（delta 帧常带 response 对象，但 status 仍是 in_progress）
+  if (payload && (payload.choices || payload.delta)) return null
+  if (payload && type === "response.completed") return null
+  const shaped = {
+    error: {
+      type: String(nested?.type ?? (isFailedEvent ? "response_failed" : "stream_error")),
+      code: String(nested?.code ?? (isFailedEvent ? "response_failed" : "stream_error")),
+      message: String(nested?.message ?? raw.slice(0, 400)),
+    },
+  }
+  return shaped
 }
 
 // 首帧侦察：最多 64KB / PEEK_TIMEOUT_MS；命中错误帧 → 抛 ApiError；否则把已读前缀交还流式转发

@@ -256,3 +256,10 @@ test("usage：percentage/balance 为 null 时不编造 0（0% 会被路由排到
   const out = await plugin.auth.usage(async () => ({ type: "api", key: "sk-x-0005", access: "jwt", expires: 0 }), {}, {})
   assert.deepEqual(out.windows, [])
 })
+
+test("provider 声明 Responses API（@ai-sdk/openai），否则会打已停用的 /v1/chat/completions", async () => {
+  const plugin = await OmniAIPlugin({ client: {} }, { fetch: async () => json({}) })
+  const cfg = {}
+  await plugin.config(cfg)
+  assert.equal(cfg.provider.omniai.npm, "@ai-sdk/openai")
+})
