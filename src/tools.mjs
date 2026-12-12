@@ -6,7 +6,7 @@ import { tokenOf, jwtUsable } from "./auth.mjs"
 import { SiteError, isAuthCode, listOf } from "./omniai-api.mjs"
 
 const TOOL_TIMEOUT_MS = 45_000
-const UA = "magpie-omniai tool/0.2.0"
+const UA = "magpie-omniai tool/0.3.0"
 
 const str = (v, max = 500) => String(v ?? "").trim().slice(0, max)
 const errText = (e) => {
@@ -22,38 +22,44 @@ function signalOf(ctx, opts = {}) {
   return signals.length ? AbortSignal.any(signals) : undefined
 }
 
-async function timedFetch(fetchImpl, url, init, ctx, opts = {}) {
+function throwIfAborted(ctx, opts) {
+  if (signalOf(ctx, opts)?.aborted) throw Object.assign(new Error("请求已取消"), { name: "AbortError", code: "cancelled" })
+}
+
+async function timedFetch(fetchImpl, url, init, ctx, opts = {}, consume = (res) => res) {
   const ctrl = new AbortController()
   const external = signalOf(ctx, opts)
   const merged = external ? AbortSignal.any([external, ctrl.signal]) : ctrl.signal
-  let timer
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => { ctrl.abort(new Error("tool timeout")); reject(new Error("站点请求超时")) }, TOOL_TIMEOUT_MS)
+  throwIfAborted(ctx, opts)
+  let timer, onAbort
+  const stopped = new Promise((_, reject) => {
+    onAbort = () => reject(Object.assign(new Error("请求已取消"), { name: "AbortError", code: "cancelled" }))
+    external?.addEventListener("abort", onAbort, { once: true })
+    timer = setTimeout(() => {
+      ctrl.abort()
+      reject(Object.assign(new Error("站点请求超时"), { code: "timeout" }))
+    }, Math.max(1, Math.min(TOOL_TIMEOUT_MS, (opts?.deadline ?? (Date.now() + TOOL_TIMEOUT_MS)) - Date.now())))
   })
   try {
     return await Promise.race([
-      fetchImpl(url, { ...init, signal: merged }).then((res) => {
-        if (res?.status >= 400 && res?.status < 500 && typeof res?.body?.cancel === "function") {
-          // 错误体仍由下面的函数限时限量读；这里不 cancel。
-        }
-        return res
-      }),
-      timeout,
+      Promise.resolve().then(() => { throwIfAborted(ctx, opts); return fetchImpl(url, { ...init, signal: merged }) }).then(consume),
+      stopped,
     ])
   } finally {
     clearTimeout(timer)
+    external?.removeEventListener("abort", onAbort)
   }
 }
 
 function envelopeOk(payload) {
-  if (!payload || typeof payload !== "object") return false
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload.success === false || payload.ok === false || payload.error) return false
   const code = payload.code
   if (code === undefined || code === null) return payload.success === true
   return code === 0 || code === "0" || code === 200 || code === "200"
 }
 
 function compact(value, depth = 0) {
-  if (depth > 4) return "[deep]"
+  if (depth > 8) return "[deep]"
   if (Array.isArray(value)) return value.slice(0, 100).map((x) => compact(x, depth + 1))
   if (value && typeof value === "object") {
     const out = {}
@@ -68,9 +74,11 @@ function compact(value, depth = 0) {
 }
 
 async function readEnvelope(res, fallback = {}) {
-  const text = await res.text().catch(() => "")
+  const text = await res.text()
   let payload = null
-  try { payload = JSON.parse(text) } catch { payload = null }
+  try { payload = JSON.parse(text) } catch {
+    throw Object.assign(new Error("站点响应格式异常"), { code: "invalid_response" })
+  }
   if (!res.ok || !envelopeOk(payload)) {
     const code = String(payload?.code ?? res.status)
     const message = str(payload?.message ?? payload?.reason ?? (typeof text === "string" ? text.slice(0, 300) : "")) || `HTTP ${res.status}`
@@ -81,9 +89,11 @@ async function readEnvelope(res, fallback = {}) {
 }
 
 async function requireJwt(getAuth, ctx, opts, { allowKey = false } = {}) {
-  const auth = await Promise.resolve(typeof getAuth === "function" ? getAuth() : null).catch(() => null)
+  throwIfAborted(ctx, opts)
+  const auth = typeof getAuth === "function" ? await getAuth(opts?.account, ctx) : null
+  throwIfAborted(ctx, opts)
   const key = tokenOf(auth)
-  const access = str(auth?.access)
+  const access = typeof auth?.access === "string" ? auth.access.trim() : ""
   if (!access || !jwtUsable({ access, expires: auth?.expires })) {
     if (allowKey && key) return { kind: "key", key, auth }
     throw Object.assign(new Error("need sign in: 站点账号登录（含 JWT）后才能使用此工具"), { code: "need_sign_in" })
@@ -99,8 +109,8 @@ async function siteGet(fetchImpl, path, jwt, ctx, opts) {
       origin: "https://sub.omniai.cc", referer: "https://sub.omniai.cc/",
       authorization: `Bearer ${jwt}`,
     },
-  }, ctx, opts)
-  return compact(await readEnvelope(res))
+  }, ctx, opts, readEnvelope)
+  return compact(res)
 }
 
 async function siteWrite(fetchImpl, method, path, jwt, body, ctx, opts) {
@@ -112,8 +122,8 @@ async function siteWrite(fetchImpl, method, path, jwt, body, ctx, opts) {
       authorization: `Bearer ${jwt}`,
     },
     body: JSON.stringify(body ?? {}),
-  }, ctx, opts)
-  return compact(await readEnvelope(res))
+  }, ctx, opts, readEnvelope)
+  return compact(res)
 }
 
 // 签到实现属于 worker-usage-checkin 的 src/checkin.mjs；这里只做安全动态 import + 导出名适配，
@@ -132,10 +142,43 @@ function pickExport(mod, names) {
 }
 
 const schema = (props = {}, required = []) => ({
-  type: "object", properties: props, required, additionalProperties: false,
+  type: "object", properties: { account: { type: "string", minLength: 1, maxLength: 320, description: "账号槽位或邮箱；多账号时必填" }, ...props }, required, additionalProperties: false,
 })
 
-export function createTools({ fetchImpl, getAuth, catalog }) {
+function invalid(message) { throw Object.assign(new Error(message), { code: "invalid_args" }) }
+function validateArgs(args, allowed) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) invalid("参数必须是对象")
+  if (Object.keys(args).some((k) => !allowed.includes(k) && k !== "account")) invalid("包含未知参数")
+  if (args.account !== undefined && (typeof args.account !== "string" || !args.account.trim() || args.account.length > 320)) invalid("account 必须是非空账号槽位或邮箱")
+}
+
+// 兑换流水不透传任意文字字段：上游可能在 message/description/嵌套 code 回显卡密。
+function redeemRecord(data) {
+  const out = {}
+  for (const key of ["id", "type", "amount", "value", "balance", "concurrency", "status", "created_at", "redeemed_at", "used_at"]) {
+    const v = data?.[key]
+    if (typeof v === "number" && Number.isFinite(v)) out[key] = v
+    else if (typeof v === "string" && (
+      ["id", "amount", "value", "balance", "concurrency"].includes(key) && /^[+-]?\d+(?:\.\d+)?$/.test(v) ||
+      key === "type" && ["balance", "concurrency", "subscription"].includes(v) ||
+      key === "status" && ["used", "redeemed", "success", "active", "unused", "expired", "disabled"].includes(v) ||
+      key.endsWith("_at") && /^\d{4}-\d{2}-\d{2}(?:[T ][\d:.+-]+Z?)?$/.test(v)
+    )) out[key] = v
+  }
+  return out
+}
+function scrubKnown(value, secrets) {
+  if (typeof value === "string") return secrets.filter((s) => typeof s === "string" && s).reduce((v, s) => v.split(s).join("[redacted]"), value)
+  if (Array.isArray(value)) return value.map((v) => scrubKnown(v, secrets))
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, scrubKnown(v, secrets)]))
+  return value
+}
+
+export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {} }) {
+  const mutated = async (kind, account) => {
+    try { await onMutation({ kind, account }) } catch { return { stage: "cache", code: "mutation_callback_failed", message: "操作已成功，额度缓存刷新失败" } }
+    return null
+  }
   const tools = {
     omniai_usage: {
       description: "读取 OmniAI 站点额度/用量（Key 的 /v1/usage，JWT 可读余额与订阅进度）",
@@ -143,17 +186,19 @@ export function createTools({ fetchImpl, getAuth, catalog }) {
         detail: { type: "boolean", description: "是否返回完整响应；默认返回精简 JSON" },
       }),
       async execute(args = {}, ctx = {}) {
-        const auth = await Promise.resolve(typeof getAuth === "function" ? getAuth() : null).catch(() => null)
+        throwIfAborted(ctx, args)
+        const auth = typeof getAuth === "function" ? await getAuth(args?.account, ctx) : null
+        throwIfAborted(ctx, args)
         const key = tokenOf(auth)
         if (!key) throw Object.assign(new Error("need sign in：请先登录 OmniAI"), { code: "need_sign_in" })
         const res = await timedFetch(fetchImpl, `${BASE}/usage`, {
           method: "GET",
           headers: { accept: "application/json", "user-agent": UA, authorization: `Bearer ${key}` },
         }, ctx, args)
-        const text = await res.text().catch(() => "")
+        const text = await res.text()
         let payload = null
         try { payload = JSON.parse(text) } catch { payload = null }
-        if (!res.ok) {
+        if (!res.ok || payload?.success === false || payload?.ok === false || payload?.error || (payload?.code !== undefined && !envelopeOk(payload))) {
           const message = str(payload?.message ?? payload?.error?.message ?? text.slice(0, 300)) || `HTTP ${res.status}`
           throw new SiteError(res.status, String(payload?.code ?? res.status), message)
         }
@@ -170,7 +215,9 @@ export function createTools({ fetchImpl, getAuth, catalog }) {
       description: "列出当前 Key 可用的聊天模型（来自 /v1/models，按 Key 分组过滤）",
       args: schema({ force: { type: "boolean", description: "强制刷新目录" } }),
       async execute(args = {}, ctx = {}) {
-        const auth = await Promise.resolve(typeof getAuth === "function" ? getAuth() : null).catch(() => null)
+        throwIfAborted(ctx, args)
+        const auth = typeof getAuth === "function" ? await getAuth(args?.account, ctx) : null
+        throwIfAborted(ctx, args)
         const key = tokenOf(auth)
         if (!key) throw Object.assign(new Error("need sign in：请先登录 OmniAI"), { code: "need_sign_in" })
         const models = catalog?.forceRead && args?.force
@@ -182,14 +229,17 @@ export function createTools({ fetchImpl, getAuth, catalog }) {
     },
     omniai_checkin_status: {
       description: "查询 OmniAI 每日签到状态（复用签到模块的 checkinStatus）",
-      args: schema({}),
+      args: schema({ month: { type: "string", pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$", description: "签到月份 YYYY-MM；省略为当月" } }),
       async execute(_args = {}, ctx = {}) {
-        const { jwt, auth } = await requireJwt(getAuth, ctx, _args)
+        validateArgs(_args, ["month"])
+        if (_args.month !== undefined && (typeof _args.month !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(_args.month))) invalid("month 必须为 YYYY-MM")
+        const { jwt } = await requireJwt(getAuth, ctx, _args)
         const mod = await checkinModule()
         const fn = pickExport(mod, ["checkinStatus", "getCheckinStatus", "status"])
         if (!fn) throw Object.assign(new Error("签到模块缺少 checkinStatus 导出"), { code: "checkin_unavailable" })
-        const out = await fn(fetchImpl, jwt, { signal: signalOf(ctx, _args) })
-        return compact({ ok: true, status: out })
+        throwIfAborted(ctx, _args)
+        const out = await fn(fetchImpl, jwt, { signal: signalOf(ctx, _args), month: _args.month })
+        return compact({ ok: out?.outcome !== "failed" && out?.ok !== false && out?.success !== false && !out?.error, status: out })
       },
     },
     omniai_checkin: {
@@ -201,8 +251,11 @@ export function createTools({ fetchImpl, getAuth, catalog }) {
         const mod = await checkinModule()
         const fn = pickExport(mod, ["claimCheckin", "checkin", "doCheckin"])
         if (!fn) throw Object.assign(new Error("签到模块缺少 claimCheckin 导出"), { code: "checkin_unavailable" })
+        throwIfAborted(ctx, args)
         const out = await fn(fetchImpl, jwt, { signal: signalOf(ctx, args) })
-        return compact({ ok: true, result: out })
+        if (!["claimed", "done"].includes(out?.outcome) || out?.ok === false || out?.success === false || out?.error) return compact({ ok: false, result: out })
+        const error = out.outcome === "claimed" ? await mutated("checkin", args.account) : null
+        return compact({ ok: true, result: out, ...(error ? { degraded: true, errors: [error] } : {}) })
       },
     },
     omniai_announcements: {
@@ -217,14 +270,62 @@ export function createTools({ fetchImpl, getAuth, catalog }) {
     },
     omniai_redeem: {
       description: "兑换 OmniAI 卡密（写操作，需要确认）",
-      args: schema({ code: { type: "string", minLength: 1, maxLength: 200 } }, ["code"]),
+      args: schema({ code: { type: "string", minLength: 1, maxLength: 200 }, confirm: { type: "boolean", description: "只有严格 true 才会提交兑换；结果未知时先查兑换记录" } }, ["code"]),
       needConfirm: true,
       async execute(args = {}, ctx = {}) {
-        const code = str(args?.code, 200)
-        if (!code) throw Object.assign(new Error("code 不能为空"), { code: "invalid_args" })
-        const { jwt } = await requireJwt(getAuth, ctx, args)
-        const data = await siteWrite(fetchImpl, "POST", "/redeem", jwt, { code }, ctx, args)
-        return compact({ ok: true, result: data })
+        validateArgs(args, ["code", "confirm"])
+        if (typeof args.code !== "string" || !args.code.trim() || args.code.trim().length > 200) invalid("code 必须是 1–200 字符的非空字符串")
+        throwIfAborted(ctx, args)
+        if (args.confirm !== true) return { ok: false, needConfirm: true, message: "请明确 confirm:true 后再兑换" }
+        const code = args.code.trim()
+        const deadline = Date.now() + 48_000
+        const boundedCtx = { ...ctx, abort: AbortSignal.any([signalOf(ctx, args), AbortSignal.timeout(48_000)].filter(Boolean)) }
+        const { jwt, auth } = await requireJwt(getAuth, boundedCtx, args)
+        const redeemArgs = { ...args, deadline }
+        let data
+        try { data = await siteWrite(fetchImpl, "POST", "/redeem", jwt, { code }, ctx, redeemArgs) }
+        catch (error) {
+          if (error instanceof SiteError && error.status < 500 && error.status !== 408) throw new SiteError(error.status, "redeem_failed", "兑换未成功，请检查兑换记录与账号状态")
+          return { ok: false, ambiguous: true, message: "兑换提交结果未知；请调用 omniai_redeem_history 查询记录，勿直接重复提交" }
+        }
+        const errors = []
+        const cacheError = await mutated("redeem", args.account)
+        if (cacheError) errors.push(cacheError)
+        const out = { ok: true, result: redeemRecord(data) }
+        try {
+          const me = await siteGet(fetchImpl, "/auth/me", jwt, ctx, redeemArgs)
+          if (!me || typeof me !== "object" || Array.isArray(me)) throw new Error("shape")
+          for (const key of ["balance", "concurrency"]) {
+            const value = me[key]
+            if ((typeof value === "number" && Number.isFinite(value)) || (typeof value === "string" && value.trim() && Number.isFinite(Number(value)))) out[key] = value
+            else errors.push({ stage: "auth/me", code: "missing_field", message: `最新 ${key} 缺失或格式异常` })
+          }
+        } catch { errors.push({ stage: "auth/me", code: "refresh_failed", message: "兑换已成功，最新余额与并发暂未读取；请稍后查询" }) }
+        if (errors.length) Object.assign(out, { degraded: true, errors })
+        return scrubKnown(out, [code, jwt, tokenOf(auth), auth?.refresh])
+      },
+    },
+    omniai_redeem_history: {
+      description: "读取兑换记录（不回显兑换码）；提交结果未知时先查询此工具，勿重复提交",
+      args: schema({ page: { type: "integer", minimum: 1, maximum: 10000 }, page_size: { type: "integer", minimum: 1, maximum: 100 } }),
+      async execute(args = {}, ctx = {}) {
+        validateArgs(args, ["page", "page_size"])
+        const page = args.page === undefined ? 1 : args.page
+        const pageSize = args.page_size === undefined ? 20 : args.page_size
+        if (!Number.isSafeInteger(page) || page < 1 || page > 10000) invalid("page 必须是 1–10000 的整数")
+        if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100) invalid("page_size 必须是 1–100 的整数")
+        const { jwt, auth } = await requireJwt(getAuth, ctx, args)
+        let data
+        try { data = await siteGet(fetchImpl, `/redeem/history?page=${page}&page_size=${pageSize}`, jwt, ctx, args) }
+        catch (error) {
+          if (error?.name === "AbortError") throw error
+          throw new SiteError(error?.status || 502, "history_failed", "兑换记录查询失败，请稍后重查")
+        }
+        const valid = Array.isArray(data) || ["items", "list", "data", "records", "rows"].some((k) => Array.isArray(data?.[k]))
+        if (!valid) return { ok: false, degraded: true, errors: [{ stage: "history", code: "invalid_shape", message: "兑换记录响应格式异常" }] }
+        const rows = listOf(data).slice(0, pageSize).map(redeemRecord)
+        const total = Number.isSafeInteger(data?.total) && data.total >= 0 ? data.total : undefined
+        return scrubKnown({ ok: true, page, page_size: pageSize, count: rows.length, history: rows, ...(total === undefined ? {} : { total }) }, [jwt, tokenOf(auth), auth?.refresh])
       },
     },
     omniai_key_list: {
@@ -270,6 +371,14 @@ export function createTools({ fetchImpl, getAuth, catalog }) {
         return { ok: true, summary: compact(data ?? {}) }
       },
     },
+  }
+  for (const tool of Object.values(tools)) {
+    const execute = tool.execute
+    tool.execute = async (args = {}, ctx = {}) => {
+      validateArgs(args, Object.keys(tool.args.properties))
+      throwIfAborted(ctx, args)
+      return execute(args, ctx)
+    }
   }
   return tools
 }

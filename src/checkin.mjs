@@ -4,7 +4,7 @@
 //   GET  https://sub.omniai.cc/api/checkin/status  → jwt Bearer
 //   POST https://sub.omniai.cc/api/checkin         → jwt Bearer，空 body
 // 返回 magpie auth.checkin 形状：
-//   {outcome:"claimed|done|ineligible|inactive|failed",credit?,streak?,message?,until?}
+//   {outcome:"claimed|done|ineligible|inactive|failed|pending",credit?,streak?,message?,until?,summary?}
 // 铁律：纯 Key 无 access/refresh → ineligible；401 → failed 且绝不 expired；
 //       取消/超时不能被 soft 吞成 done；失败不能说「没有可领项」。
 import { SITE } from "./provider.mjs"
@@ -45,6 +45,47 @@ export function ineligibleResult(auth) {
   }
 }
 
+/**
+ * 按 UTC+8（北京时间）计算当前日期字符串 "YYYY-MM-DD"，不依赖本机时区。
+ */
+export function beijingDay(nowMs = Date.now()) {
+  const d = new Date(nowMs + 8 * 3600 * 1000)
+  const y = d.getUTCFullYear()
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0")
+  const day = String(d.getUTCDate()).padStart(2, "0")
+  return `${y}-${m}-${day}`
+}
+
+/**
+ * 把站点 status 的 data 归一成统一摘要对象，缺字段用 null。
+ */
+export function checkinSummary(statusData) {
+  const d = statusData && typeof statusData === "object" ? statusData : {}
+  const boolOrNull = (v) => (typeof v === "boolean" ? v : null)
+  const history = Array.isArray(d.history)
+    ? d.history.map((h) => ({
+        date: h?.date ?? null,
+        amount: numOrNull(h?.amount),
+        at: h?.at ?? null,
+      }))
+    : null
+  return {
+    enabled: boolOrNull(d.enabled),
+    checkedIn: boolOrNull(d.checked_in),
+    canCheckin: boolOrNull(d.can_checkin),
+    amount: numOrNull(d.amount),
+    baseAmount: numOrNull(d.base_amount),
+    tomorrowAmount: numOrNull(d.tomorrow_amount),
+    streak: numOrNull(d.streak),
+    monthCount: numOrNull(d.month_count),
+    monthTotal: numOrNull(d.month_total),
+    month: typeof d.month === "string" ? d.month : null,
+    periodKey: typeof d.period_key === "string" ? d.period_key : null,
+    nextResetAt: typeof d.next_reset_at === "string" ? d.next_reset_at : null,
+    history,
+  }
+}
+
 function headers(jwt) {
   return { accept: "application/json", "user-agent": UA, authorization: `Bearer ${jwt}` }
 }
@@ -56,10 +97,10 @@ async function readJson(res) {
 
 function envelope(payload, status) {
   if (!payload || typeof payload !== "object") return { ok: false, code: String(status ?? ""), message: "" }
-  // 站点信封是数字 code：0/200/20000 成功；其余失败；success:true 兼容
+  // 站点严格 code===0 才成功；兼容 payload 无 code 但 success===true
   const n = numOrNull(payload.code)
   const code = n !== null ? String(n) : String(payload.code ?? "")
-  const ok = payload.success === true || n === 0 || n === 200 || n === 20000 || code === "0" || code === "200" || code === "20000"
+  const ok = (n === 0 || code === "0") || (payload.code === undefined && payload.success === true)
   return { ok, payload, code, message: redact(String(payload.message ?? payload.msg ?? "")) }
 }
 
@@ -67,7 +108,7 @@ function isDone(payload, statusCode = 0) {
   if (statusCode === 409) return true
   if (typeof payload?.checked_in === "boolean" && payload.checked_in) return true
   if (typeof payload?.checked_in_today === "boolean" && payload.checked_in_today) return true
-  if (payload?.can_checkin === false) return true
+  // can_checkin===false 单独不证明已领，由 checkinStatus 分流为 inactive
   const code = String(payload?.code ?? statusCode ?? "")
   const text = `${code} ${payload?.message ?? payload?.msg ?? ""}`
   return /DAILY_CHECKIN_ALREADY|ALREADY_CHECKED|ALREADY_DONE|已签到|已领取/.test(text)
@@ -75,8 +116,8 @@ function isDone(payload, statusCode = 0) {
 
 function creditOf(payload) {
   const candidates = [
-    payload?.amount, payload?.reward_amount, payload?.reward, payload?.credit, payload?.quota_awarded,
-    payload?.data?.amount, payload?.data?.reward_amount, payload?.data?.reward,
+    payload?.data?.amount, payload?.amount, payload?.reward_amount, payload?.reward, payload?.credit, payload?.quota_awarded,
+    payload?.data?.reward_amount, payload?.data?.reward,
   ]
   for (const v of candidates) {
     const n = numOrNull(v)
@@ -86,7 +127,7 @@ function creditOf(payload) {
 }
 
 function streakOf(payload) {
-  const candidates = [payload?.streak, payload?.continuous_days, payload?.data?.streak, payload?.data?.continuous_days]
+  const candidates = [payload?.data?.streak, payload?.streak, payload?.continuous_days, payload?.data?.continuous_days]
   for (const v of candidates) {
     const n = numOrNull(v)
     if (n !== null) return n
@@ -95,7 +136,14 @@ function streakOf(payload) {
 }
 
 function untilOf(payload) {
-  const v = payload?.next_checkin_at ?? payload?.reset_at ?? payload?.until ?? payload?.tomorrow ?? payload?.data?.next_checkin_at
+  // 优先读站点权威字段 next_reset_at
+  const v = payload?.next_reset_at
+    ?? payload?.data?.next_reset_at
+    ?? payload?.next_checkin_at
+    ?? payload?.reset_at
+    ?? payload?.until
+    ?? payload?.tomorrow
+    ?? payload?.data?.next_checkin_at
   return typeof v === "string" && v ? v : undefined
 }
 
@@ -110,6 +158,15 @@ function authFailure(message) {
     ? text
     : "站点登录态失效，请重新用站点账号登录后再签到"
   return failed(hint, 401)
+}
+
+function isPausedMessage(msg) {
+  const s = String(msg ?? "")
+  return /暂停|paused|DISABLED/i.test(s)
+}
+
+function isValidMonth(m) {
+  return /^\d{4}-\d{2}$/.test(String(m ?? ""))
 }
 
 async function request(fetchImpl, url, { method, jwt, signal }) {
@@ -127,14 +184,25 @@ async function request(fetchImpl, url, { method, jwt, signal }) {
   return { res, payload, text }
 }
 
-// 只读状态：inactive / done / 可签到
-export async function checkinStatus(fetchImpl, jwt, { signal } = {}) {
+// 只读状态：inactive / done / pending / ineligible
+export async function checkinStatus(fetchImpl, jwt, { signal, month } = {}) {
   const token = String(jwt ?? "").trim()
   if (!token || !jwtStillValid(token)) return ineligibleResult({})
   try {
-    const { res, payload } = await request(fetchImpl, STATUS_URL, { method: "GET", jwt: token, signal })
+    let url = STATUS_URL
+    if (isValidMonth(month)) {
+      url += `?month=${encodeURIComponent(month)}`
+    }
+    const { res, payload } = await request(fetchImpl, url, { method: "GET", jwt: token, signal })
     if (res.status === 401) return authFailure(payload?.message)
-    if (res.status === 403 || res.status === 404) {
+    if (res.status === 403) {
+      const msg = String(payload?.message ?? payload?.msg ?? "")
+      if (isPausedMessage(msg)) {
+        return { outcome: "inactive", message: redact(msg) || "签到已暂停，请稍后再试" }
+      }
+      return { outcome: "ineligible", message: "该账号无权使用站点签到" }
+    }
+    if (res.status === 404) {
       return { outcome: "ineligible", message: "该账号无权使用站点签到" }
     }
     if (!res.ok) return failed(payload?.message || `签到状态查询失败（HTTP ${res.status}）`, res.status)
@@ -144,22 +212,46 @@ export async function checkinStatus(fetchImpl, jwt, { signal } = {}) {
       if (/DISABLED|NOT_ENABLED|INACTIVE|CLOSED/.test(env.code)) return { outcome: "inactive", message: env.message || "站点未开启签到" }
       return failed(env.message || `签到状态查询失败（code ${env.code}）`, res.status)
     }
-    if (payload?.enabled === false || payload?.data?.enabled === false) {
+    const data = payload?.data ?? payload ?? {}
+    if (data.enabled === false) {
       return { outcome: "inactive", message: "站点当前未开启签到" }
     }
-    if (isDone(payload)) {
+    const summary = checkinSummary(data)
+    const until = untilOf(payload) ?? untilOf(data) ?? summary.nextResetAt ?? undefined
+    // done 只认强证据：checked_in:true / checked_in_today:true / 409 / 精确已签到语义
+    if (isDone(data, res.status) || isDone(payload, res.status)) {
       return {
         outcome: "done",
-        ...(streakOf(payload) !== null ? { streak: streakOf(payload) } : {}),
-        ...(untilOf(payload) ? { until: untilOf(payload) } : {}),
+        ...(streakOf(data) !== null ? { streak: streakOf(data) } : {}),
+        ...(until ? { until } : {}),
+        summary,
         message: "今天已经签到过了",
       }
     }
-    // 站点没说「今天已签」也没说无权限 = 状态可签但未签：这是内部 pending 语义，
-    // 绝不能报成 ineligible（ineligible 在宿主意指「不适用」，会让 auth.checkin 直接放弃领取）。
+    // can_checkin:false 单独不证明已领（可能是暂停/未到时间/资格问题）→ inactive，可稍后重试
+    if (data.can_checkin === false) {
+      return {
+        outcome: "inactive",
+        ...(until ? { until } : {}),
+        summary,
+        message: "当前不可签到（站点未确认可领取），稍后重试",
+      }
+    }
+    // pending（宿主会据此发 POST 领取）必须有明确的可签证据：checked_in:false 或 can_checkin:true。
+    // 空 data / 字段缺失绝不自动 pending，避免 scheduler 在状态不明时盲目发领取请求。
+    if (data.checked_in === false || data.can_checkin === true) {
+      return {
+        outcome: "pending",
+        ...(until ? { until } : {}),
+        summary,
+        message: redact(String(payload?.message ?? data?.message ?? "今天还没签到，可以领取")),
+      }
+    }
     return {
-      outcome: "pending",
-      message: redact(String(payload?.message ?? payload?.data?.message ?? "今天还没签到，可以领取")),
+      outcome: "failed",
+      ...(until ? { until } : {}),
+      summary,
+      message: "站点状态未提供签到资格信息（缺少 checked_in/can_checkin），暂不自动领取，请稍后重新查询",
     }
   } catch (error) {
     if (signal?.aborted || error?.name === "AbortError") throw error
@@ -174,8 +266,14 @@ export async function claimCheckin(fetchImpl, jwt, { signal } = {}) {
   try {
     const { res, payload } = await request(fetchImpl, CLAIM_URL, { method: "POST", jwt: token, signal })
     if (res.status === 401) return authFailure(payload?.message)
-    if (res.status === 403) return { outcome: "ineligible", message: "该账号无权领取签到奖励" }
-    if (res.status === 409 || isDone(payload, payload, res.status)) {
+    if (res.status === 403) {
+      const msg = String(payload?.message ?? payload?.msg ?? "")
+      if (isPausedMessage(msg)) {
+        return { outcome: "inactive", message: redact(msg) || "签到已暂停，请稍后再试" }
+      }
+      return { outcome: "ineligible", message: "该账号无权领取签到奖励" }
+    }
+    if (res.status === 409 || isDone(payload, res.status) || isDone(payload?.data, res.status)) {
       return {
         outcome: "done",
         ...(streakOf(payload) !== null ? { streak: streakOf(payload) } : {}),
@@ -187,23 +285,33 @@ export async function claimCheckin(fetchImpl, jwt, { signal } = {}) {
     const env = envelope(payload, res.status)
     if (!env.ok) {
       if (env.code === "401" || /AUTH|UNAUTHORIZED|INVALID_TOKEN/i.test(env.code)) return authFailure(env.message)
-      if (/ALREADY|DAILY_CHECKIN_ALREADY|CHECKED_IN/.test(env.code)) return { outcome: "done", message: "今天已经签到过了" }
+      if (/ALREADY|DAILY_CHECKIN_ALREADY|CHECKED_IN/.test(env.code) || /ALREADY|DAILY_CHECKIN_ALREADY|CHECKED_IN|已签到|已领取/.test(env.message)) {
+        return { outcome: "done", message: "今天已经签到过了" }
+      }
       if (/DISABLED|NOT_ENABLED|INACTIVE|CLOSED/.test(env.code) || /disabled|not enabled|未开启|关闭/.test(env.message)) {
         return { outcome: "inactive", message: env.message || "站点未开启签到" }
       }
       return failed(env.message || `签到领取失败（code ${env.code}）`, res.status)
+    }
+    const data = payload?.data ?? payload ?? {}
+    // code:0 但 message 表示功能关闭/暂停：不算领取成功，inactive 可稍后重试
+    if (data.enabled === false || /disabled|not enabled|paused|未开启|关闭|暂停/i.test(env.message)) {
+      return { outcome: "inactive", message: env.message || "站点未开启签到" }
     }
     const credit = creditOf(payload)
     if (credit === null) {
       // 站点说成功却没给有限 amount：不能声称领取成功，也不能说「没有可领项」
       return failed("站点返回成功但未给出有效的签到奖励数额，请稍后查看站点余额或重新查询签到状态")
     }
+    const until = untilOf(payload) ?? untilOf(data) ?? undefined
+    const periodKey = typeof data.period_key === "string" ? data.period_key : (typeof payload?.period_key === "string" ? payload.period_key : undefined)
     return {
       outcome: "claimed",
       credit,
-      ...(streakOf(payload) !== null ? { streak: streakOf(payload) } : {}),
-      ...(untilOf(payload) ? { until: untilOf(payload) } : {}),
-      message: redact(String(payload?.message ?? payload?.data?.message ?? "签到成功")),
+      ...(streakOf(data) !== null ? { streak: streakOf(data) } : {}),
+      ...(until ? { until } : {}),
+      ...(periodKey ? { periodKey } : {}),
+      message: redact(String(payload?.message ?? data?.message ?? "签到成功")),
     }
   } catch (error) {
     if (signal?.aborted || error?.name === "AbortError") throw error

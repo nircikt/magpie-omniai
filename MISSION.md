@@ -1,7 +1,7 @@
-# MISSION — magpie-omniai 全量修复 0.2.0
+# MISSION — magpie-omniai 每日签到与兑换 0.3.0
 
 ## GOAL
-把 `D:\DSH NEXT\Harness\workspace\default-workspace\magpie-omniai` 从“聊天可用”修到全审计问题闭环：功能、效率、协议、韧性、工具、签到、CI、文档；发布 v0.2.0 到 GitHub + magpie 并真实验证。
+把 OmniAI 每日自动签到与兑换码功能完整接入 magpie-omniai：核实真实接口、导入指定站点会话且保留 API Key、自动签到调度与兑换历史/余额更新、测试审查、GitHub 发布及 magpie 装机实测，最后清理本会话临时文件。
 
 ## CONSTRAINTS
 - 不重启 magpie；改装机只 `magpie plugin rm/add #sha` + `magpie provider on omniai`。
@@ -28,7 +28,7 @@
 | F11 | 发布门 v0.1.1 当前 0 fail；55 tests / 127 check 全绿 | 实测 | 高 |
 
 ## DECISIONS
-- 版本目标 v0.2.0；保持 provider id `omniai`、包名、仓库名不变。
+- 当前版本目标 v0.3.0；保持 provider id `omniai`、包名、仓库名不变。v0.2.0为已完成历史基线。
 - 首轮实现范围：P0+P1 全修；P2 有明确端点的只读/写 tool 一并补齐，站点关闭项只做门禁说明。
 - SSE 选择“无阻塞快速出口”：流式立即返回，流内错误帧 `controller.error()`；同时保证 CRLF/CR-only/LF。
 - usage 按 key hash  inflight + cache；`/v1/usage` 作为 Key 级真源，JWT progress 为账号级补充。
@@ -40,7 +40,12 @@
 - 旧 chat/completions 路线：站点 400 `chat_completions_disabled`，勿回退。
 
 ## NEXT
-实现 v0.2.0 补丁：usage-key + checkin + tools + SSE 行状态机 + usage inflight/abort + capability family + catalog last-good + headers/error body + CI/docs/tests。验收：全测试绿、check 绿、release verify 绿、装机后 provider test + 网关/key usage/checkin 状态验证。
+第3轮修复审查已收口：基线240/241；最新281/281、check328/328。三路子代理结果已集成：LevelDB seq墓碑、scheduler锁内ensure/degraded、sidecar代际绑定非阻塞锁；主集成补精确槽位、并发重登保护、refresh缓存身份隔离、Key额度保留、兑换48s预算。下一步发布v0.3.0并装机，CLI导入浏览器会话，启用autoCheckin并验证宿主工具与余额。
+- 当前宿主0.1.5560；BUG#1未复发；4份配置备份时间戳20261213-041625。
+- 最新281/281、check328/328（15测试文件）；无host写回跨工厂恢复、并发重登、基础槽宿主续期、非阻塞sidecar锁、degraded缓存不覆Key均已回归。
+- 真机只读导入校验通过：1枚本站浏览器候选，refresh存在、Key归属一致；余额1658.7497694。真实历史1条；今日done，streak2，nextReset=2026-12-14T00:00:00+08:00。尚未宿主导入；无新兑换码所以无兑换POST。
+- 子代理：fix-scheduler改scheduler与测试；audit-import改leveldb与测试；session-store新增自持会话仓与测试。主代理改index/credstore/tools/session-manager。
+- 本轮临时输出：%TEMP%/omniai-round3-tests.txt；此前本会话.probe待收尾清理。
 
 ## STATUS — COMPLETE (2026-12-13)
 - 实现并发布 v0.2.0：99 tests / 217 checks 全绿。
@@ -48,6 +53,22 @@
 - 装机：`github:nircikt/magpie-omniai#1a0140153f70dcacf633923152c69c2f39f87908` 0.2.0，provider on，9 个工具注册。
 - 真机：`magpie provider test omniai` responses ✓；网关非流式 + 流式均通；`magpie quota refresh omniai` 读到余额 1759.97 left。
 - 验证脚本：除工作树有任务账本提交外，tag/release/version/install/provider 全 ok；账本提交后工作树干净。
+
+## 0.3.0 — 进行中（每日签到 + 兑换）
+
+### 已确证
+- 签到契约来自站点 `/checkin/calendar.js`：`GET /api/checkin/status[?month]`、无 body `POST /api/checkin`，JWT，成功严格 `code:0`；`next_reset_at` 是下次资格真源。
+- 兑换：`POST /api/v1/redeem` `{code}`；历史 `GET /api/v1/redeem/history?page&page_size`；成功后 `/auth/me` 更新余额与并发数。
+- 宿主凭据接口：`client.auth.set({path:{id},body})`；未知 `auth.get/lock` 是 `{data:undefined}` stub，不能靠函数存在判可用；`input.directory` 是 magpie 配置目录。
+- 第3轮实测当前 CLI `magpie plugin --help` 存在 `plugin options <name> [<json>|off]`；可设置 `{"autoCheckin":true}`，此前摘要称无该子命令已过时；不混用 provider `auth.options` 声明。
+- 签到模块 24 tests 全绿；根集成/插件/签到 55 tests 全绿（含一次 refresh 供 status+claim 回归）。
+- 实际工具注册前缀 `magpie-omniai_`，v0.2.0 当前 9 个工具；v0.3.0 历史工具尚在并行集成。
+
+### 约束与当前焦点
+- 不重启 magpie；不改 provider id；不发布 npm；不输出真实凭据。
+- 自动调度仅宿主常驻期间运行；多账号无明确选择不自动换号；调度器不自动读浏览器。
+- 当前：收口 LevelDB/SST 真机导入、账号归属校验、跨进程调度锁、兑换历史与确认测试，再全量门禁、GitHub v0.3.0 发布与装机实测。
+- 未提供真实兑换码，绝不编造/花费卡密；兑换以 mock 行为测试 + 真实历史只读验证。
 
 ## EVIDENCE_LOG
 `D:\DSH NEXT\Harness\workspace\default-workspace\magpie-omniai\MISSION-EVENTS.jsonl`（append-only）

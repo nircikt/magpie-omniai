@@ -2,9 +2,9 @@
 
 把 [sub.omniai.cc](https://sub.omniai.cc)（**Sub2API** 网关，站点版本 0.2.18）接进 magpie 的 provider 插件：用站点签发的 API Key 反代 `https://sub.omniai.cc/v1`，并补齐额度、自动签到、同包工具、模型目录与流式协议的完整契约。
 
-当前版本 **0.2.0**。
+当前版本 **0.3.0**（开发中）。
 
-## 0.2.0 的能力与限制一览
+## 0.3.0 的能力与限制一览
 
 | 能力 | 0.2.0 的实际情况 | 限制 |
 |---|---|---|
@@ -47,13 +47,14 @@ magpie provider on omniai           # 登录后才会出现这个 provider
 
 ## 登录
 
-两种方式，任选一种：
+三种方式，任选一种：
 
 1. **API Key（sk-…）** —— 粘贴站点「API Keys」页创建的 Key。聊天 + 纯 Key 额度（`/v1/usage`）可用；订阅窗口与自动签到不可用（没有 JWT）。
 2. **站点账号登录（邮箱 + 密码）** —— 插件调用 `/api/v1/auth/login`，自动取用现有 active Key（没有就按首个可用分组创建一个），同时持有 JWT：可用于订阅窗口、自动签到与站点活动工具。
    - 账号启用 TOTP 2FA 时，请改用方式 1。
    - 密码只在登录请求里使用，不落盘；落盘的是 Key + JWT refresh_token。
    - 读 Key 列表失败时**绝不新建 Key**（`POST /keys` 不幂等），同一邮箱的登录用账号锁串行化。
+3. **导入浏览器站点登录（签到 / 兑换）** —— 已在 Chrome / Edge 登录站点后，选择此登录方式；插件只读该站点 Local Storage 的会话，验证 `/auth/me` 与现有 Key 归属一致才采纳，保留原 Key。没有可用会话时明确失败，不创建 Key、不自动换账号。调度器不会偷偷读浏览器，只有显式登录才导入。
 
 ## 额度卡片
 
@@ -67,9 +68,21 @@ magpie provider on omniai           # 登录后才会出现这个 provider
 
 ## 自动签到
 
-`auth.checkin` 钩子是原生的：宿主按自己的节奏调用，插件返回签到结果。
+`auth.checkin` 钩子由 magpie 原生调度；插件另提供可选的 10 分钟巡检。默认关闭，在 Plugin options 中显式开启：
 
-- 站点账号登录：`GET /api/checkin/status` 判断今天是否已签，未签则 `POST /api/checkin`；站点信封用数字 `code`，`claimCheckin`/`checkinStatus` 来自 `src/checkin.mjs`，结果如实上报（`claimed/done/ineligible/inactive/failed`）。状态接口只能**否决**（无权限 `ineligible`、未开启 `inactive`、已签 `done`），未签一律 `pending` 并继续领取——把「今天还没签」误判成 `ineligible` 会让宿主直接放弃领取。金额用严格数值读取，缺值不谎称领取成功。
+```powershell
+magpie plugin options omniai '{"autoCheckin":true}'
+```
+
+关闭用 `magpie plugin options omniai '{"autoCheckin":false}'`。这是 JSON 选项值，不是 schema；设置前保留其他已有选项，避免整份覆盖。
+
+- 巡检间隔 10 分钟，失败退避 30 分钟；按站点北京时间日界与 `next_reset_at` 判断下次资格。
+- 同日账本 + 跨进程锁防止重复提交；只有明确 `pending` 才 POST，状态不明不猜、不重发写请求。
+- **只在 magpie 常驻进程运行期间有效**；magpie 关闭时不签到，也不是 Windows 系统计划任务。短命 CLI 进程通过持久账本/锁避免重复提交，不能代替常驻调度。
+- 多账号必须精确选择账号；无明确选择时停止，不按“最近保存”自动换号。可用 `checkinAccount:"omniai#槽位"` 固定自动签到账号；工具用 `account` 参数，宿主有明确账号上下文时沿用该槽位。
+- 签到、工具、额度与宿主续期共享 refresh 协调。轮换先保存插件自持会话副本，再尝试宿主写回；副本按账号/Key/登录代际绑定，宿主写回失败如实标记 `degraded`。API Key 始终保留。
+
+- 站点账号登录：`GET /api/checkin/status` 判断今天是否已签，未签则 `POST /api/checkin`；站点信封用数字 `code`，`claimCheckin`/`checkinStatus` 来自 `src/checkin.mjs`，结果如实上报（`claimed/done/ineligible/inactive/failed`）。状态接口只能**否决**（无权限 `ineligible`、未开启 `inactive`、已签 `done`），只有明确 `checked_in:false` 或 `can_checkin:true` 才 `pending`；空 `{}`/资格字段缺失返回 `failed`，不自动领取。金额用严格数值读取，缺值不谎称领取成功。
 - 纯 Key 登录：返回 **`ineligible`**（没有 JWT，站点不允许 Key 签到），不是 `failed`，也不清登录态。
 - 取消（宿主 abort）与 429/5xx 分开处理：取消不会被伪装成「已签到」，失败保留 `kept` 让宿主退避，不会静默吞掉奖励。
 
@@ -88,16 +101,19 @@ magpie provider on omniai           # 登录后才会出现这个 provider
 |---|---|---|
 | `omniai_usage` | 只读 | Key 级 `/v1/usage`；有 JWT 时再补余额与订阅进度 |
 | `omniai_models` | 只读 | `/v1/models` 目录（`force` 可强刷） |
-| `omniai_checkin_status` | 只读 | 今日签到状态 |
+| `omniai_checkin_status` | 只读 | 今日签到状态（可查指定月份） |
 | `omniai_checkin` | 写 | 执行签到（结果如实回报，已签不重领） |
 | `omniai_announcements` | 只读 | 站点公告 |
 | `omniai_points_summary` | 只读 | 推荐/积分汇总（`/api/referrals/summary`） |
 | `omniai_key_list` | 只读 | 站点账号的 Key 列表（状态/分组/额度；不输出完整明文） |
 | `omniai_key_update` | 写 | 改 Key 名称/分组（需确认） |
-| `omniai_redeem` | 写 | 兑换卡密（需确认） |
+| `omniai_redeem` | 写 | 兑换卡密（`confirm:true`，只 POST 一次） |
+| `omniai_redeem_history` | 只读 | 兑换记录分页，用于核对歧义提交是否已入账 |
 
-- 写操作带 `needConfirm`；目标不唯一（多个分组/多把 Key）时返回 `ambiguous` 并列出候选，绝不猜。
-- 纯 Key 登录时，依赖 JWT 的工具回报 `ineligible` 而不是报错堆栈；`omniai_usage` / `omniai_models` 纯 Key 也能用。
+- 写操作带 `needConfirm`，兑换还要求参数 `confirm:true`；目标不唯一时返回 `ambiguous`，绝不猜。
+- 卡密原样保留大小写，只提交一次。超时/断连表示**结果未知**，不自动重发 POST；用 `omniai_redeem_history` 核对是否已入账。成功后重新读取最新余额与并发数；补充读取失败用 `degraded` 如实说明，不撤销已成功的兑换。
+- 宿主注册的完整名前缀为 `magpie-omniai_`（实测），例如 `magpie-omniai_omniai_redeem_history`；源码仍声明短名。
+- 纯 Key 登录时，依赖 JWT 的工具返回 `need_sign_in`，签到钩子返回 `ineligible`；`omniai_usage` / `omniai_models` 纯 Key 也能用。
 - 站点关闭的功能（模型广场等）不提供工具，也不返回假数据。
 
 ## 流式与协议

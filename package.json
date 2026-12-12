@@ -1,6 +1,6 @@
 {
   "name": "magpie-omniai",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "OmniAI (Sub2API) provider for magpie — reverse proxy for https://sub.omniai.cc/v1",
   "type": "module",
   "main": "./index.mjs",
@@ -31,6 +31,9 @@
         "website": "https://sub.omniai.cc"
       }
     },
-    "maxConcurrency": 2
+    "maxConcurrency": 2,
+    "options": {
+      "autoCheckin": false
+    }
   }
 }

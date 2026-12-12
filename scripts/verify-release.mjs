@@ -20,7 +20,8 @@
 // Exit 0 only when every check passes.
 
 import { execFileSync } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { readFileSync, readdirSync } from "node:fs"
+import { createHash } from "node:crypto"
 import { join } from "node:path"
 
 const [repoDir, tagArg, specNeedle] = process.argv.slice(2)
@@ -45,6 +46,23 @@ const ok = (m) => console.log("  ok   " + m)
 const bad = (m) => { fails.push(m); console.log("  FAIL " + m) }
 const check = (cond, m) => (cond ? ok(m) : bad(m))
 
+function runtimeHash(root) {
+  const files = ['index.mjs', 'package.json']
+  const walk = (relative) => {
+    for (const entry of readdirSync(join(root, relative), {withFileTypes:true})) {
+      const name = `${relative}/${entry.name}`
+      if (entry.isDirectory()) walk(name)
+      else if (entry.isFile()) files.push(name)
+    }
+  }
+  walk('src')
+  const hash = createHash('sha256')
+  for (const file of files.sort()) {
+    const bytes = readFileSync(join(root,file))
+    hash.update(`${file.length}:${file}:${bytes.length}:`).update(bytes)
+  }
+  return hash.digest('hex')
+}
 const git = (...a) => execFileSync("git", a, { cwd: repoDir, encoding: "utf8" }).trim()
 // api.github.com usually works without the proxy while codeload/github.com git
 // transport is flaky; clear the proxy so gh reads the live refs directly.
@@ -109,6 +127,7 @@ try {
       check(installed.version === want, `local-path spec version ${installed.version} == ${want}`)
       const installedHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: spec, encoding: "utf8" }).trim()
       check(installedHead === head, "installed tree == released commit")
+      check(runtimeHash(spec) === runtimeHash(repoDir), "installed runtime bytes == source")
     } else {
       const sha = (spec.match(/#([0-9a-f]{7,40})/) || [])[1]
       check(!!sha && head.startsWith(sha), `github spec sha ${sha} matches HEAD`)
@@ -116,6 +135,7 @@ try {
       try {
         const installed = JSON.parse(readFileSync(pj, "utf8"))
         check(installed.version === want, `installed package version ${installed.version} == ${want}`)
+        check(runtimeHash(join(pj, '..')) === runtimeHash(repoDir), "installed runtime bytes == source")
       } catch { bad("installed package.json unreadable: " + pj) }
     }
     const provider = lines.slice(idx + 1).find((l) => /^\s+\S+\s+\(/.test(l))

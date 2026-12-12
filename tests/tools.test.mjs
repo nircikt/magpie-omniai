@@ -22,7 +22,7 @@ function tempStore(store) {
   return { dir, done: () => rmSync(dir, { recursive: true, force: true }) }
 }
 
-test("credstore：按 provider 精确键/槽前缀取记录，多账号取最近保存，匹配不到返回 null", () => {
+test("credstore：精确选择账号，多账号缺省报歧义而非默认最新", () => {
   const store = {
     other: { type: "api", key: "sk-other" },
     omniai: { type: "api", key: "sk-a", metadata: { savedAt: "2026-12-10T00:00:00Z" } },
@@ -30,10 +30,13 @@ test("credstore：按 provider 精确键/槽前缀取记录，多账号取最近
     "omniai#old": { type: "api", key: "sk-c", metadata: { savedAt: "2026-12-01T00:00:00Z" } },
   }
   assert.deepEqual(recordsOf(store).map((r) => r.key), ["omniai", "omniai#work", "omniai#old"])
-  assert.equal(pickRecord(store).key, "sk-b", "缺省取最近保存")
+  assert.throws(() => pickRecord(store), (e) => e.code === "account_ambiguous" && e.ambiguous === true)
+  assert.equal(pickRecord({ omniai: store.omniai }).key, "sk-a", "单账号缺省可用")
   assert.equal(pickRecord(store, "omniai#old").key, "sk-c")
   assert.equal(pickRecord(store, "old").key, "sk-c", "槽名精确匹配")
   assert.equal(pickRecord(store, "work").key, "sk-b", "accountId 精确匹配")
+  assert.throws(() => pickRecord(store, "omniai"), (e) => e.code === "account_ambiguous")
+  assert.equal(pickRecord(store, "omniai#missing"), null)
   assert.equal(pickRecord(store, "nobody"), null, "匹配不到绝不静默落到别的账号")
   assert.equal(pickRecord({}), null)
   assert.equal(pickRecord(null), null)
@@ -71,8 +74,8 @@ test("tool 签到：位置参数契约与 src/checkin.mjs 对齐（fetchImpl, jw
   const calls = []
   const fetchImpl = async (url, init) => {
     calls.push({ url: String(url), auth: init?.headers?.authorization, signal: !!init?.signal })
-    if (String(url).endsWith("/api/checkin/status")) {
-      return json({ code: 0, data: { checked_in_today: false, streak: 2 } })
+    if (String(url).includes("/api/checkin/status")) {
+      return json({ code: 0, data: { checked_in: false, streak: 2 } })
     }
     return json({ code: 0, data: { amount: 1.5 } })
   }
@@ -107,7 +110,7 @@ test("tool 签到：ctx.abort 取消后不再打上游（取消绝不伪装成�
   const plugin = await OmniAIPlugin({ getAuth: async () => auth }, { fetch: fetchImpl })
   const out = await plugin.tool.omniai_checkin.execute({}, { abort: abort.signal }).then(() => null, (e) => e)
   assert.ok(out, "取消要如实报错，不能返回 {ok:true}")
-  assert.equal(hits, 1)
+  assert.equal(hits, 0, "已取消先退出，零上游请求")
 })
 
 test("tool 签到：纯 Key（无 JWT）→ need_sign_in，且不打上游", async () => {

@@ -18,7 +18,7 @@ export function mergeRefreshedAuth(auth, fresh) {
   if (fresh?.access) out.access = String(fresh.access)
   if (fresh?.refresh) out.refresh = String(fresh.refresh)
   if (Number.isFinite(fresh?.expires) && fresh.expires > 0) out.expires = fresh.expires
-  delete out.type
+  if (out.type === "success") delete out.type
   return out
 }
 

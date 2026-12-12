@@ -18,14 +18,18 @@ import { createRelay } from "./src/relay.mjs"
 import { createCatalogReader, parseModelsPayload } from "./src/catalog.mjs"
 import { errorResponse, asApiError, redact, CODES } from "./src/errors.mjs"
 import { createTools } from "./src/tools.mjs"
-import { readAuthFile } from "./src/credstore.mjs"
+import { readAuthFile, resolveScope, readStore, storePath, recordsOf } from "./src/credstore.mjs"
 import {
   login, refreshJwt, me, listKeys, availableGroups, subscriptionProgress, createKey,
   pickKey, subscriptionWindows, listOf, numOrNull, SiteError, isAuthCode,
 } from "./src/omniai-api.mjs"
 import { keyUsage } from "./src/usage-key.mjs"
-import { checkinStatus, claimCheckin, ineligibleResult } from "./src/checkin.mjs"
+import { checkinStatus, claimCheckin, ineligibleResult, jwtStillValid } from "./src/checkin.mjs"
+import { importSiteSession } from "./src/browser-session.mjs"
+import { startAutoCheckin, stopAutoCheckin } from "./src/scheduler.mjs"
 import { refreshTokenOf, mergeRefreshedAuth } from "./src/session.mjs"
+import { createSessionManager } from "./src/session-manager.mjs"
+import { createSessionStore } from "./src/session-store.mjs"
 
 const VERSION = createRequire(import.meta.url)("./package.json").version
 const UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 magpie-omniai/${VERSION}`
@@ -43,6 +47,11 @@ const log = () => {}
 
 const isAbort = (error, signal) => signal?.aborted || error?.name === "AbortError" || error?.code === "ABORT_ERR"
 
+// 真实凭据记录必须带 key/access/refresh 之一；宿主 stub 的 {data:undefined} 不算。
+const isAuthRecord = (value) =>
+  !!value && typeof value === "object" &&
+  (String(value.key ?? "").trim() || String(value.access ?? "").trim() || String(value.refresh ?? "").trim())
+
 function pruneUsageCache(now = Date.now()) {
   if (SHARED.cache.size <= USAGE_MAX_ENTRIES) return
   const entries = [...SHARED.cache.entries()].sort((a, b) => (a[1]?.at ?? 0) - (b[1]?.at ?? 0))
@@ -59,6 +68,120 @@ function clampWindows(list, plan) {
 export const OmniAIPlugin = async (input, options) => {
   const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
   const client = input?.client
+
+  // 账号存储键：每次 hook 执行动态取（宿主 keyFor 语义：有当前账号 scope 且 provider 匹配
+  // 返回 'omniai#slot'，否则 'omniai'）。绝不工厂期缓存。
+  const accountScope = () => {
+    try {
+      const scope = input?.magpie?.account?.(PROVIDER)
+      if (typeof scope === "string" && scope) return scope
+    } catch { /* 宿主未提供时退回配置目录兜底 */ }
+    return input?.account ?? ""
+  }
+
+  // 把续期结果写回宿主账号记录。实测宿主只认 {path:{id},body}（id 会被 keyFor 映射到当前槽位）；
+  // 裸对象被静默丢弃。结果必须校验：宿主未知方法 stub 返回 {data:undefined}，不能当写成功。
+  const persistRefresh = async (oldAuth, fresh, scope = accountScope() || PROVIDER) => {
+    if (!client?.auth?.set) return false
+    let latest = oldAuth
+    if (input?.directory) {
+      latest = readStore(storePath(input.directory))[scope]
+      if (!latest || tokenOf(latest) !== tokenOf(oldAuth) ||
+          latest.access !== oldAuth?.access || latest.refresh !== oldAuth?.refresh) return false
+    }
+    const mergedAuth = mergeRefreshedAuth(latest, fresh)
+    try {
+      const res = await Promise.resolve(client.auth.set({ path: { id: scope }, body: mergedAuth }))
+      return !!(res && res.data !== undefined && res.data !== false)
+    } catch {
+      return false
+    }
+  }
+
+  // 凭据来源：注入 getAuth（测试/兼容）→ 磁盘只读兜底。
+  // client.auth.get 是 {data:undefined} stub，不可用；多账号缺省报歧义，绝不默认最新。
+  const getStoredAuth = async (requestedAccount = "", useHostScope = true) => {
+    const requested = typeof requestedAccount === "string" ? requestedAccount.trim() : ""
+    if (requested && input?.directory) {
+      const exact = readAuthFile({ dir: input.directory, account: requested })
+      if (isAuthRecord(exact)) return exact
+      return null
+    }
+    if (typeof input?.getAuth === "function") {
+      const auth = await Promise.resolve(input.getAuth(requested)).catch((error) => {
+        if (error?.code === "account_ambiguous" || error?.ambiguous) throw error
+        return null
+      })
+      if (isAuthRecord(auth)) return auth
+    }
+    const disk = readAuthFile({ dir: input?.directory, account: requested || (useHostScope ? accountScope() : "") })
+    return isAuthRecord(disk) ? disk : null
+  }
+  const sessionStore = createSessionStore({ directory: options?.sessionDirectory || options?.checkinDirectory || input?.directory })
+  // Every consumer shares refresh coordination; rotated tickets are saved even when host writes are disabled.
+  const ensureSession = async (auth, { signal, scope = accountScope() || PROVIDER, persist = true } = {}) => {
+    // Resolve aliases to the exact host slot before any write. Tests without a host directory stay isolated.
+    if (input?.directory) {
+      const matches = recordsOf(readStore(storePath(input.directory))).filter(r => tokenOf(r.auth) === tokenOf(auth) && r.auth?.access === auth?.access && r.auth?.refresh === auth?.refresh)
+      if (matches.length === 1) scope = matches[0].key
+      else scope = resolveScope({ dir: input.directory, account: scope }) || scope
+    }
+    const current = sessionStore.read(scope, auth)
+    const manager = createSessionManager({
+      fetchImpl, directory: options?.sessionDirectory || options?.checkinDirectory || input?.directory,
+      readAuth: async () => {
+        const disk = input?.directory ? readStore(storePath(input.directory))[scope] :
+          (typeof input?.getAuth === "function" ? await getStoredAuth(scope) : null)
+        if (disk && tokenOf(disk) !== tokenOf(auth)) throw Object.assign(new Error("account changed during session refresh"), { code: "account_changed" })
+        const sameIdentity = disk && tokenOf(disk) === tokenOf(auth)
+        const changed = sameIdentity && (disk.access !== auth?.access || disk.refresh !== auth?.refresh)
+        return sessionStore.read(scope, changed ? disk : current)
+      },
+      persist: async (_scope, rotated) => {
+        let ledgerSaved = sessionStore.write(scope, rotated, current)
+        for (let attempt = 0; !ledgerSaved && attempt < 10; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 25))
+          ledgerSaved = sessionStore.write(scope, rotated, current)
+        }
+        const hostSaved = persist ? await persistRefresh(auth, rotated, scope) : true
+        return ledgerSaved && hostSaved
+      },
+    })
+    return manager.ensure(current, { signal, scope })
+  }
+  const invalidateUsage = () => { SHARED.cache.clear() }
+
+  // 仅由显式登录操作读取指定站点的浏览器会话；既有 Key 必须与站点账号匹配。
+  async function loginFromBrowser() {
+    const old = await getStoredAuth()
+    const found = await importSiteSession({
+      fetchImpl, expectedKey: old?.key, expectedUid: old?.metadata?.uid,
+      expectedEmail: old?.metadata?.email,
+      signal: AbortSignal.timeout(45_000),
+    })
+    if (!found?.ok) throw new SiteError(400, found?.reason ?? "no_browser_session", "未找到与当前账号匹配的有效站点会话，请重新登录站点后导入")
+    const key = old?.key || pickKey(await listKeys(fetchImpl, found.access))?.key
+    if (!key) throw new SiteError(400, "key_missing", "站点账号暂无可用 API Key，请先创建 Key")
+    invalidateUsage()
+    // 宿主落盘字段白名单（AM1）：type/key/access/refresh/expires/accountId/uid/metadata；
+    // 会话来源等信息一律进 metadata，顶层自定义字段会被静默丢弃。
+    return successOf({
+      ...old,
+      key,
+      access: found.access,
+      refresh: found.refresh || "",
+      expires: found.expires ?? 0,
+      accountId: found.email ?? old?.accountId,
+      ...(found.uid !== undefined ? { uid: found.uid } : {}),
+      metadata: {
+        ...old?.metadata,
+        ...(found.email ? { email: found.email } : {}),
+        ...(found.uid !== undefined ? { uid: found.uid } : {}),
+        sessionSource: "browser",
+        sessionImportedAt: new Date().toISOString(),
+      },
+    })
+  }
 
   const catalog = createCatalogReader({
     fetchImpl,
@@ -177,6 +300,20 @@ export const OmniAIPlugin = async (input, options) => {
             }
           },
         },
+        {
+          type: "oauth",
+          label: "导入浏览器站点登录（签到 / 兑换，保留现有 Key）",
+          async authorize() {
+            return {
+              url: `${SITE}/login`, method: "auto",
+              instructions: "读取本机 Chrome/Edge 中 OmniAI 的现有登录，会校验与当前 API Key 的归属。",
+              callback: async () => {
+                try { return await loginFromBrowser() }
+                catch (error) { return failedOf(error) }
+              },
+            }
+          },
+        },
       ],
 
       async loader(getAuth) {
@@ -199,7 +336,8 @@ export const OmniAIPlugin = async (input, options) => {
       async refresh(auth) {
         if (!auth?.refresh) return
         try {
-          const fresh = await refreshJwt(fetchImpl, String(auth.refresh))
+          const fresh = await ensureSession(auth, { persist: false })
+          if (!fresh?.access || fresh === auth) return
           return {
             access: fresh.access,
             ...(fresh.refresh ? { refresh: fresh.refresh } : {}),
@@ -257,17 +395,16 @@ export const OmniAIPlugin = async (input, options) => {
         const entry = { promise: null, riderAbort: new AbortController() }
         // 先登记再 await：并发用户不会各打一次 /usage
         const ownerRaw = (async () => {
-          let jwt = String(auth?.access ?? "")
-          const ensureJwt = async () => {
-            if (jwtUsable({ access: jwt, expires: auth?.expires })) return jwt
-            if (!auth?.refresh) throw new SiteError(401, "session_expired", "额度会话已过期")
-            const fresh = await refreshJwt(fetchImpl, String(auth.refresh), { signal: merged })
-            jwt = String(fresh.access ?? "")
-            if (!signal?.aborted && jwt && client?.auth?.set) {
-              // 合并写回（整体替换形状：必须展开旧记录）；signal 作废时绝不落旧数据
-              await Promise.resolve(client.auth.set(mergeRefreshedAuth(auth, fresh))).catch(() => {})
-            }
-            return jwt
+          let currentAuth = sessionStore.read(accountScope() || PROVIDER, auth)
+          let refreshPromise = null
+          const ensureJwt = () => {
+            if (jwtUsable(currentAuth)) return Promise.resolve(String(currentAuth.access ?? ""))
+            if (!currentAuth?.refresh) throw new SiteError(401, "session_expired", "额度会话已过期")
+            refreshPromise ??= (async () => {
+              currentAuth = await ensureSession(currentAuth, { signal: merged })
+              return String(currentAuth.access ?? "")
+            })()
+            return refreshPromise
           }
           const readOnce = async () => {
             // Key 级额度是权威；JWT 级 progress / me 只是补充。纯 Key 也能读到 Key 级窗口。
@@ -276,7 +413,7 @@ export const OmniAIPlugin = async (input, options) => {
               return []
             })
             const jwtTask = (async () => {
-              if (!refreshTokenOf(auth) && !jwtUsable({ access: jwt, expires: auth?.expires })) return null
+              if (!refreshTokenOf(currentAuth) && !jwtUsable(currentAuth)) return null
               const token = await ensureJwt()
               if (!token) return null
               const [progress, user] = await Promise.all([
@@ -284,7 +421,10 @@ export const OmniAIPlugin = async (input, options) => {
                 me(fetchImpl, token, { signal: merged }).catch(() => null),
               ])
               return { progress, user }
-            })()
+            })().catch(error => {
+              if (isAbort(error, merged)) throw error
+              return { degraded: true }
+            })
             const [keyWindows, jwtData] = await Promise.all([keyTask, jwtTask])
             const windows = Array.isArray(keyWindows) ? [...keyWindows] : []
 
@@ -317,7 +457,9 @@ export const OmniAIPlugin = async (input, options) => {
             }
 
             const plan = String(auth?.metadata?.group ?? auth?.metadata?.email ?? jwtData?.user?.email ?? "").trim()
-            return clampWindows(windows, plan || undefined)
+            const result = clampWindows(windows, plan || undefined)
+            if (jwtData?.degraded || currentAuth?.degraded) Object.assign(result, { degraded: true, errors: [{ code: "site_session_degraded", message: "站点会话补充或写回暂未完成，Key 额度仍保留" }] })
+            return result
           }
           try {
             return await readOnce()
@@ -363,24 +505,27 @@ export const OmniAIPlugin = async (input, options) => {
       // 每日签到：magpie auth.checkin hook。ensureJwt 一次，401 不标 sign_in_expired。
       async checkin(getAuth, _provider, opts = {}) {
         // 宿主的 getAuth 可能是同步/异步、也可能缺省；两种形状都归一成 auth | null
-        const auth = await Promise.resolve(typeof getAuth === "function" ? getAuth() : null).catch(() => null)
+        const passed = await Promise.resolve(typeof getAuth === "function" ? getAuth() : null).catch(() => null)
+        // 宿主传入的账号记录若缺字段（或只是 stub 的 {data:undefined}），回退到本插件的凭据链。
+        const auth = isAuthRecord(passed) ? passed : await getStoredAuth()
         const eligible = ineligibleResult(auth)
         if (eligible) return eligible
         const signal = opts?.signal
-        let jwt = String(auth?.access ?? "")
-        const ensureJwt = async () => {
-          if (jwtUsable({ access: jwt, expires: auth?.expires })) return jwt
-          if (!auth?.refresh) return ""
-          const fresh = await refreshJwt(fetchImpl, String(auth.refresh), { signal })
-          jwt = String(fresh.access ?? "")
-          if (!signal?.aborted && jwt && client?.auth?.set) {
-            await Promise.resolve(client.auth.set(mergeRefreshedAuth(auth, fresh))).catch(() => {})
-          }
-          return jwt
+        let currentAuth = sessionStore.read(accountScope() || PROVIDER, auth)
+        let refreshPromise = null
+        const ensureJwt = () => {
+          if (jwtUsable(currentAuth)) return Promise.resolve(String(currentAuth.access ?? ""))
+          if (!currentAuth?.refresh) return Promise.resolve("")
+          // 同轮 status/claim 共享一次 refresh；局部记录同步 expires/refresh，绝不拿已轮换旧票再刷。
+          refreshPromise ??= (async () => {
+            currentAuth = await ensureSession(currentAuth, { signal })
+            return String(currentAuth.access ?? "")
+          })()
+          return refreshPromise
         }
         const call = async (fn) => {
           const token = await ensureJwt()
-          if (!token) return ineligibleResult(auth)
+          if (!token) return { outcome: "failed", message: "站点登录已过期，请重新导入会话" }
           return fn(fetchImpl, token, { signal })
         }
         try {
@@ -391,15 +536,11 @@ export const OmniAIPlugin = async (input, options) => {
             if (isAbort(error, signal)) throw error
             status = null
           }
-          // 状态接口只能「否决」：无权限/未开启/已签才短路；pending 与状态失败都必须去领取
-          if (status?.outcome === "inactive" || status?.outcome === "ineligible") return status
-          if (status?.outcome === "done") return status
-          // 状态提示今天可签（或状态接口不可用）才领取；一次重试只覆盖站点瞬时抖动
-          const first = await call(claimCheckin)
-          if (first.outcome === "claimed" || first.outcome === "done" || first.outcome === "inactive" || first.outcome === "ineligible") return first
-          if (signal?.aborted) throw Object.assign(new Error("签到已取消"), { name: "AbortError" })
-          const second = await call(claimCheckin)
-          return second
+          // 仅明确可签才提交，写请求结果未知时先查状态，不重复 POST。
+          if (status?.outcome !== "pending") return status ?? { outcome: "failed", message: "签到状态读取失败，请稍后重查" }
+          const result = await call(claimCheckin)
+          if (result?.outcome === "claimed" || result?.outcome === "done") invalidateUsage()
+          return currentAuth?.degraded ? { ...result, degraded: true } : result
         } catch (error) {
           if (isAbort(error, signal)) throw error
           return { outcome: "failed", message: redact(`签到失败：${error?.message ?? error}`) }
@@ -418,29 +559,53 @@ export const OmniAIPlugin = async (input, options) => {
     },
 
     // 同包工具钩子：不建独立包；execute 复用登录态，ctx.abort 透传
-    // 凭据三级来源：宿主注入的 input.getAuth → 宿主 client.auth.get → plugin-auth.json 只读兜底
-    // （宿主契约只保证 tool 的 ctx 有 abort/directory，不保证注入 getAuth）
+    // 凭据来源：注入 getAuth（测试/兼容）→ plugin-auth.json 只读兜底（按宿主槽位精确选账号）；
+    // 宿主 client.auth.get 实测是 {data:undefined} stub，不可用
     tool: createTools({
       fetchImpl,
-      getAuth: async () => {
-        if (typeof input?.getAuth === "function") {
-          const a = await Promise.resolve(input.getAuth()).catch(() => null)
-          if (a) return a
+      getAuth: async (account, ctx) => {
+        const auth = await getStoredAuth(account)
+        if (!auth) return null
+        try { return await ensureSession(auth, { signal: ctx?.abort, scope: account || accountScope() || PROVIDER }) }
+        catch (error) {
+          if (error?.code === "account_ambiguous" || isAbort(error, ctx?.abort)) throw error
+          return auth // Site-session failure never disables the independent chat/API key.
         }
-        const fromClient = await Promise.resolve(client?.auth?.get?.()).catch(() => null)
-        if (fromClient) return fromClient
-        return readAuthFile({ dir: input?.directory, account: input?.account ?? "" })
       },
+      onMutation: invalidateUsage,
       catalog,
     }),
 
     _internal: {
       PROVIDER, BASE, SITE, VERSION,
-      loginWithPassword, modelsForConfig, modelsForProvider, subscriptionWindows, pickKey, keyUsage, checkinStatus, claimCheckin,
+      loginWithPassword, loginFromBrowser, modelsForConfig, modelsForProvider, subscriptionWindows, pickKey, keyUsage, checkinStatus, claimCheckin,
       resetUsageCache: () => { SHARED.cache.clear(); SHARED.inflight.clear() },
       resetCatalogCache: () => catalog.clear(),
       createTools,
     },
+  }
+  // 自动签到显式开启；宿主常驻期间运行，关闭 magpie 时不运行。
+  // 单测/离线导入默认不启动；通过 plugin options 持久化开关。
+  // 作用域 = 账号存储槽（宿主 keyFor），工厂期解析一次即可（调度循环归属当前槽位账号）。
+  const checkinScope = options?.checkinAccount || accountScope() || PROVIDER
+  if (options?.autoCheckin === true) {
+    const loop = startAutoCheckin({
+      // 插件实例重载时停旧循环，防止多实例共用账号重复签到。
+      onBeforeStart: () => stopAutoCheckin(checkinScope),
+      fetchImpl, getAuth: () => getStoredAuth(options?.checkinAccount ?? "", false),
+      session: { ensure: ensureSession },
+      status: checkinStatus,
+      claim: async (...args) => {
+        const result = await claimCheckin(...args)
+        if (result?.outcome === "claimed" || result?.outcome === "done") invalidateUsage()
+        return result
+      },
+      jwtStillValid, directory: options?.checkinDirectory || input?.directory,
+      scope: checkinScope,
+    })
+    plugin._internal.autoCheckin = loop
+  } else if (options?.autoCheckin === false) {
+    stopAutoCheckin(checkinScope)
   }
   return plugin
 }

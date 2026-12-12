@@ -149,7 +149,7 @@ function streamThrough(res, reader, signal) {
     if (settled) return
     settled = true
     cleanup()
-    reader.cancel().catch(() => {})
+    try { Promise.resolve(reader.cancel()).catch(() => {}) } catch { /* already closed */ }
     ctrl?.error(err)
   }
   const hasIdle = Number.isFinite(IDLE_TIMEOUT_MS) && IDLE_TIMEOUT_MS > 0
@@ -197,7 +197,7 @@ function streamThrough(res, reader, signal) {
     cancel(reason) {
       settled = true
       cleanup()
-      return reader.cancel(reason).catch(() => {})
+      try { return Promise.resolve(reader.cancel(reason)).catch(() => {}) } catch { return undefined }
     },
   })
   return new Response(stream, { status: res.status, statusText: res.statusText, headers })

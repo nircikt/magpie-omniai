@@ -133,19 +133,22 @@ test("usage：订阅窗口 + 余额窗口，used 是百分比数值", async () =
   assert.equal(bal.used, undefined)         // 钱包窗口不参与路由
 })
 
-test("usage：JWT 过期但有 refresh → 续期后读额度并写回", async () => {
+test("usage：JWT 过期但有 refresh → 续期后读额度并按宿主形状 {path:{id},body} 写回", async () => {
   const sets = []
   const fetchImpl = router({
     "POST /api/v1/auth/refresh": () => json(env({ access_token: "jwt-new", refresh_token: "ref-2", expires_in: 3600 })),
     "GET /api/v1/subscriptions/progress": () => json(env([{ progress: { group_name: "G", daily: { limit_usd: 5, used_usd: 1, percentage: 20 } } }])),
     "GET /api/v1/auth/me": () => json(env({ balance: 1 })),
   })
-  const plugin = await OmniAIPlugin({ client: { auth: { set: async (v) => { sets.push(v) } } } }, { fetch: fetchImpl })
+  // 宿主实测：auth.set 只认 {path:{id},body}；裸对象静默丢弃（返回 {data:true} 但零写入）。
+  const plugin = await OmniAIPlugin({ client: { auth: { set: async (v) => { sets.push(v); return { data: true } } } } }, { fetch: fetchImpl })
   plugin._internal.resetUsageCache()
   const out = await plugin.auth.usage(async () => ({ type: "api", key: "sk-x-0002", access: "old", expires: Date.now() - 1000, refresh: "ref-1" }), {}, {})
   assert.ok(!out.error, JSON.stringify(out))
-  assert.ok(sets.length >= 1 && sets[0].access === "jwt-new")
-  assert.equal(sets[0].key, "sk-x-0002")     // 写回不得丢 key
+  assert.ok(sets.length >= 1, "必须调用宿主 set 写回")
+  assert.ok(sets[0].path && typeof sets[0].path.id === "string", "写回必须带 path.id（宿主 keyFor 映射槽位）")
+  assert.equal(sets[0].body.access, "jwt-new")
+  assert.equal(sets[0].body.key, "sk-x-0002")   // 写回不得丢 key
 })
 
 test("usage：纯 Key 登录（无 JWT）返回空窗口，不报错", async () => {
@@ -267,10 +270,10 @@ test("provider 声明 Responses API（@ai-sdk/openai），否则会打已停用�
 const TOOL_NAMES = [
   "omniai_usage", "omniai_models", "omniai_checkin_status", "omniai_checkin",
   "omniai_announcements", "omniai_redeem", "omniai_key_list", "omniai_key_update",
-  "omniai_points_summary",
+  "omniai_points_summary", "omniai_redeem_history",
 ]
 
-test("tool 同包钩子：九个工具短名注册，JSON Schema 与写操作确认标记齐全", async () => {
+test("tool 同包钩子：十个工具短名注册，JSON Schema 与写操作确认标记齐全", async () => {
   const plugin = await OmniAIPlugin({ client: {} }, { fetch: async () => json({}) })
   assert.ok(plugin.tool && typeof plugin.tool === "object")
   assert.deepEqual(Object.keys(plugin.tool).sort(), [...TOOL_NAMES].sort())
@@ -322,7 +325,7 @@ test("tool execute：Key 类读工具走网关，JWT 类工具纯 Key 返回 nee
 
   for (const name of ["omniai_checkin_status", "omniai_checkin", "omniai_redeem", "omniai_key_list", "omniai_key_update"]) {
     current = auth
-    const err = await rejectionOf(plugin.tool[name].execute(name === "omniai_redeem" ? { code: "X" } : name === "omniai_key_update" ? { id: 1, name: "n" } : {}, {}))
+    const err = await rejectionOf(plugin.tool[name].execute(name === "omniai_redeem" ? { code: "X", confirm: true } : name === "omniai_key_update" ? { id: 1, name: "n" } : {}, {}))
     assert.equal(err.code, "need_sign_in", name)
   }
 })
@@ -332,6 +335,7 @@ test("tool execute：写操作带确认标记，Key 列表脱敏，redeem/update
   const fetchImpl = router({
     "GET /api/v1/keys": () => json(env([{ id: 7, name: "cli", key: "sk-plaintext-0009", status: "active" }])),
     "POST /api/v1/redeem": (_u, init) => { calls.push(["POST", "/api/v1/redeem", JSON.parse(init.body)]); return json(env({ ok: true })) },
+    "GET /api/v1/auth/me": () => json(env({ balance: 12, concurrency: 3 })),
     "PUT /api/v1/keys/7": (_u, init) => { calls.push(["PUT", "/api/v1/keys/7", JSON.parse(init.body)]); return json(env({ ok: true })) },
   })
   const auth = { type: "api", key: "sk-tool-0002", access: "jwt-tool-2", expires: Date.now() + 600_000 }
@@ -343,8 +347,8 @@ test("tool execute：写操作带确认标记，Key 列表脱敏，redeem/update
   assert.equal(JSON.stringify(keys).includes("sk-plaintext-0009"), false)
 
   assert.equal(plugin.tool.omniai_redeem.needConfirm, true)
-  const redeem = await plugin.tool.omniai_redeem.execute({ code: "CARD-1" }, {})
-  assert.deepEqual(redeem, { ok: true, result: { ok: true } })
+  const redeem = await plugin.tool.omniai_redeem.execute({ code: "CARD-1", confirm: true }, {})
+  assert.deepEqual(redeem, { ok: true, result: {}, balance: 12, concurrency: 3 })
   assert.deepEqual(calls[0], ["POST", "/api/v1/redeem", { code: "CARD-1" }])
 
   assert.equal(plugin.tool.omniai_key_update.needConfirm, true)

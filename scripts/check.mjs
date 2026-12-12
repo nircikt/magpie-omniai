@@ -14,7 +14,7 @@ const json = (obj, status = 200, headers = {}) =>
 
 // ---------- 1. manifest ----------
 // 目标版本单一真源在 package.json；verify-release.mjs 由它推导 tag，不硬编码版本号。
-const TARGET_VERSION = "0.2.0"
+const TARGET_VERSION = "0.3.0"
 
 check(pkg.type === "module", "package.json type=module")
 check(pkg.version === TARGET_VERSION, `package.json 版本 = ${TARGET_VERSION}（实际 ${pkg.version}）`)
@@ -237,6 +237,22 @@ check(checkinFiles.length >= 1, `src 下有 checkin 模块（实际 ${checkinFil
 check(srcNames.includes("credstore.mjs"), "src/credstore.mjs 存在（tool 凭据 plugin-auth.json 只读兜底）")
 check(srcNames.includes("tools.mjs"), "src/tools.mjs 存在（同包 tool 钩子）")
 check(srcNames.includes("session.mjs"), "src/session.mjs 存在（JWT 续期/合并写回）")
+for (const name of ["browser-session.mjs", "leveldb.mjs", "scheduler.mjs"]) {
+  check(srcNames.includes(name), `src/${name} 存在（会话导入与每日调度模块）`)
+}
+const oauthMethod = (hooks?.auth?.methods ?? []).find((m) => m.type === "oauth")
+check(!!oauthMethod, "auth.methods 含浏览器会话导入（type=oauth）")
+if (oauthMethod) {
+  const initKey = Object.keys(oauthMethod).find((k) => typeof oauthMethod[k] === "function")
+  check(!!initKey, "oauth 方式自带即时 init 函数")
+  if (initKey) {
+    let flow, flowError
+    try { flow = await oauthMethod[initKey]() } catch (error) { flowError = error }
+    check(!flowError, `oauth init 不联网不抛错（${flowError?.message ?? "无错"}）`)
+    check(flow?.method === "auto" && typeof flow?.callback === "function", "oauth 走 auto 流程且提供 callback")
+  }
+}
+check(pkg.magpie?.options?.autoCheckin === false, "magpie.options.autoCheckin 是 JSON 布尔默认值 false（不是 schema）")
 
 // 测试：glob 动态发现，新增测试文件自动纳入，文档里不数条目
 const testDir = join(root, "tests")
@@ -265,7 +281,9 @@ const docs = [
   [/npm test/, "README 写 npm test"],
   [/npm run check/, "README 写 npm run check"],
   [/verify-release\.mjs/, "README 写发布验证脚本"],
-  [/\b0\.2\.0\b/, "README 标注 0.2.0"],
+  [/\b0\.3\.0\b/, "README 标注 0.3.0"],
+  [/autoCheckin/, "README 写明自动调度开关"],
+  [/omniai_redeem_history/, "README 写明兑换历史工具"],
 ]
 for (const [re, label] of docs) check(re.test(readme), label)
 check(!/没有免登录额度端点|无额度端点|纯 ?Key[^\n。]{0,24}读不到额度/.test(readme), "README 不含过时「纯 Key 无额度端点」说法")

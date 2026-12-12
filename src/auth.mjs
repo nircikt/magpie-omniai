@@ -27,10 +27,20 @@ export function mergedAuth(oldAuth, fresh) {
   return { ...(oldAuth ?? {}), ...fresh }
 }
 
-// 账号级串行锁（可选）：宿主未提供 client.auth.lock 时退化为直接执行
+// 账号级串行锁（可选）：宿主未提供 client.auth.lock 时退化为直接执行。
+// 实测宿主对未知方法返回 {data:undefined} 的 stub 而非 undefined——typeof 检测会命中假锁，
+// callback 根本不会执行（实测 callbackRan=false）。因此 lock 之后必须校验回调真的跑过；
+// 没跑就自己执行，绝不静默吞掉。
 export function withAccountLock(client, accountPath, fn) {
-  if (typeof client?.auth?.lock !== "function") return fn(undefined)
-  return client.auth.lock({ path: { id: accountPath } }, async (stored) => fn(stored))
+  let callbackRan = false
+  const run = async () => {
+    callbackRan = true
+    return fn(undefined)
+  }
+  if (typeof client?.auth?.lock !== "function") return run()
+  return Promise.resolve(client.auth.lock({ path: { id: accountPath } }, run))
+    .then((res) => (callbackRan ? res : run()))
+    .catch((error) => (callbackRan ? Promise.reject(error) : run()))
 }
 
 // JWT 是否仍可用（提前 60s 视为过期）
