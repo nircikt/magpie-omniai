@@ -1,6 +1,6 @@
 {
   "name": "magpie-omniai",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "OmniAI (Sub2API) provider for magpie — reverse proxy for https://sub.omniai.cc/v1",
   "type": "module",
   "main": "./index.mjs",
@@ -13,13 +13,12 @@
   "files": [
     "index.mjs",
     "src",
-    "scripts/check.mjs",
-    "tests",
+    "package.json",
     "README.md",
     "CHANGELOG.md"
   ],
   "scripts": {
-    "test": "node --test tests/catalog.test.mjs tests/errors.test.mjs tests/plugin.test.mjs tests/relay.test.mjs",
+    "test": "node --test tests/*.test.mjs",
     "check": "node scripts/check.mjs"
   },
   "magpie": {

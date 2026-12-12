@@ -1,7 +1,7 @@
 // relay 行为 —— 只 stub fetch，不联网
 import test from "node:test"
 import assert from "node:assert/strict"
-import { createRelay } from "../src/relay.mjs"
+import { createRelay, errorFromSseBlock, splitSseFrames, collectSseEvents } from "../src/relay.mjs"
 
 const json = (obj, status = 200, headers = {}) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json", ...headers } })
@@ -59,7 +59,7 @@ test("分组无权限 403 → 保留 403 kept", async () => {
   assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
 })
 
-test("429 无 Retry-After → 回退 60", async () => {
+test("429 无 Retry-After → 回退 60（数字 0 → 1 秒，单独在 errors 测试锁）", async () => {
   const relay = relayWith(async () => json({ error: { code: "rate_limit_exceeded", message: "slow" } }, 429))
   const res = await relay("https://sub.omniai.cc/v1/chat/completions", { method: "POST", body: "{}" })
   assert.equal(res.status, 429)
@@ -91,21 +91,22 @@ test("200 正常 chat.completion 原样透传且删压缩头", async () => {
   assert.equal(await res.text(), '{"id":"c1","object":"chat.completion","choices":[]}')
 })
 
-test("SSE 首帧 event:error（HTTP 200）→ 归一为 429，并把 Retry-After 补上", async () => {
+test("SSE 首帧 event:error（HTTP 200）→ 流内错误终止（响应头不阻塞）", async () => {
   const payload = "event: error\ndata: {\"error\":{\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\",\"message\":\"busy\"}}\n\n"
   const res = await relayWith(async () => sse([payload]))
     ("https://sub.omniai.cc/v1/chat/completions", { method: "POST", body: "{}" })
-  assert.equal(res.status, 429)
-  assert.equal(res.headers.get("retry-after"), "60")
+  assert.equal(res.status, 200)
+  await assert.rejects(() => res.text(), /rate_limit_exceeded|上游限流|busy/)
 })
 
-test("SSE 首帧错误跨 chunk 拆分也能识别", async () => {
+test("SSE 首帧错误跨 chunk 拆分也能识别（流内错误终止）", async () => {
   const parts = ["event: err", "or\ndata: {\"error\":{\"code\":\"INVALID_API_KEY\",", "\"message\":\"bad\"}}\n\n"]
   const res = await relayWith(async () => sse(parts))
     ("https://sub.omniai.cc/v1/chat/completions", { method: "POST", body: "{}" })
-  assert.equal(res.status, 401)
+  assert.equal(res.status, 200)
+  const text = await res.text()
+  assert.match(text, /"error"/)
 })
-
 test("正常 SSE（含 keepalive 注释）完整透传", async () => {
   const chunks = [
     ": keepalive\n\n",
@@ -189,10 +190,9 @@ test("Responses 首帧 event: response.failed → 归一为错误，不当正文
     baseURL: "https://sub.omniai.cc/v1",
   })
   const res = await relay("https://sub.omniai.cc/v1/responses", { method: "POST", body: "{}" })
-  assert.equal(res.status, 429)
-  assert.equal(res.headers.get("retry-after"), "60")
-  const payload = await res.json()
-  assert.equal(payload.error.code, "rate_limited")
+  assert.equal(res.status, 200)
+  await assert.rejects(() => res.text(), /rate_limit_exceeded|slow down/)
+  // 头不阻塞：错误在流内终止
 })
 
 test("Responses 正常帧（in_progress / completed）绝不能被当成错误帧", async () => {
@@ -212,3 +212,6 @@ test("Responses 正常帧（in_progress / completed）绝不能被当成错误�
   const text = await res.text()
   assert.match(text, /response\.completed/)
 })
+
+
+

@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.2.0 — 2026-12-13
+
+**从「聊天可用」修到全审计闭环：额度真源、自动签到、同包工具、SSE 双分帧、目录 last-good、CI 与发布门。**
+
+### 额度（修掉三条硬错误）
+
+- **纯 Key 额度恢复**：`GET /v1/usage`（Bearer Key）实测 200，可读余额、今日用量与 `model_stats`；此前「纯 Key 没有免登录额度端点」是错误结论，已删。新增 `src/usage-key.mjs`（端点 + 形状归一 + 数值守卫）。
+- **inflight 去重真正生效**：原先 `inflight` 声明了却没用，3 并发会打出 6 次用户面请求；现在按 Key 哈希共用同一个上游 promise，搭车方各有自己的 `signal`，可即时取消，记账收在发起方。
+- **abort 真的传到上游**：`usage` 超时/宿主取消时 `AbortController` 会 abort 上游请求，不再只是本地 `Promise.race` 空转。
+- **cacheKey 不再含 JWT**：缓存键改成 Key 哈希（不含 access token），换 JWT 不再击穿缓存，也不把 token 片段写进键；成功 60 秒 / 失败 5 秒，宿主 `asked` 用 2 秒短 TTL 刷新（不再完全绕过）。缓存 256 条上限 + LRU prune。
+- `/v1/usage` 的 `unrestricted/quota_limited` 两种模式都映射成窗口：余额/剩余用有限数字（缺值不编造），`quota`/`rate_limits` 只在有限且 `limit>0` 时产 used 百分比，`reset_at` → `resetsAt`、`expires_at` → `aside`；403 无分组静默空数组，其他错误抛 SiteError/ApiError 且文案脱敏。
+- 额度读取合并三条来源：`/v1/usage`（Key 级真源）、订阅窗口（账号级补充）、Key `quota/quota_used`。
+
+### 自动签到
+
+- 新增 `auth.checkin` 原生钩子：`GET /api/checkin/status` 判断、未签则 `POST /api/checkin`；`src/checkin.mjs` 承载站点契约。
+- 纯 Key 登录返回 **`ineligible`**（不是 `failed`，不清登录态）；需要站点账号（JWT）才可签。
+- 取消不被伪装成「已签到 / 没有可领项」（`cancelled`/`claimed`/`done` 分开），429/5xx 保留 `kept` 让宿主退避。
+
+### 同包 tools + 站点活动覆盖
+
+- 新增 `tool` 钩子（同一个包，不建独立插件）：站点活动/公告、Key 列表、额度与用量、签到状态。
+- 只读工具直接读站点账号态；写工具（签到、创建 Key）带 `needConfirm`，目标不唯一（多分组/多 Key）返回 `ambiguous` 并列候选，绝不猜。
+- 站点关闭的功能（模型广场等）不提供工具、不返回假数据；纯 Key 登录时 JWT 类工具回报 `ineligible`。
+
+### SSE / 流式
+
+- **CRLF 与 LF 都认**：行状态机按 `\r\n` / `\r` / `\n` 统一切帧（此前只认 `\n\n`，CRLF 慢流会被看门狗判 504、CRLF 错误帧会吞掉正文）。
+- **错误优先**：`event: error` 与 `event: response.failed` 都归一成真实状态码 + `Retry-After`，HTTP 200 也不当正文。
+- **无阻塞快速出口**：流式拿到上游响应立即返回，流内错误 `controller.error()` 结束，不再为侦察首帧把整条流卡住。
+- carry 缓冲加 1 MiB 护栏，超限走错误退出；压缩头（`content-encoding` / `content-length`）重包剔除。
+
+### 模型与能力位
+
+- 能力位补 `gpt-6` / `gpt-6.1` 家族（多模态 + 推理 + 工具），此前正则只到 `gpt-5`，新模型被误判成纯文本无推理。
+- 目录 **last-good**：`/v1/models` 拉取失败保留上一次成功目录，不再清空成 0 个模型；缓存按 Key 隔离。
+
+### 错误体与响应头
+
+- 错误体读取加大小/时间上限（不把超大错误页读进内存、不无限等）。
+- 响应头按白名单透传，`set-cookie` 一律剔除，避免把站点会话 cookie 泄给宿主或日志。
+- `Retry-After` 统一封顶 60s、非法值回退 60s；显式 `Retry-After: 0` 视为 1s（0 会让宿主立即重试，等于自己造 429 风暴）。
+
+### CI / 自检 / 发布门
+
+- `.github/workflows/ci.yml`：**Windows runner + Node 22 / 24 矩阵**，跑 `npm test` 与 `npm run check`，控制台统一 UTF-8（`chcp 65001` + `PYTHONUTF8`/`PYTHONIOENCODING`）。
+- `scripts/check.mjs` 改为**动态发现与统计**：不再硬编码条目数（README 曾写 121、实际 127），并新增断言——版本 0.2.0、打包清单只含运行所需文件、README 不含过时「纯 Key 无额度端点」说法、provider 声明 `@ai-sdk/openai`、`tool` 与 `auth.checkin` 钩子存在、`src/usage-key.mjs` 与 checkin 模块存在、CRLF 测试存在、CI 工作流存在。
+- `scripts.test` 改为 `node --test tests/*.test.mjs`（glob 发现，新增测试文件自动纳入，不再列文件名）。
+- `package.json` `files` 收敛为 `index.mjs` + `src` + `package.json` + `README.md` + `CHANGELOG.md`：测试与 `scripts/`（自检、发布验证）不入包。
+- `scripts/verify-release.mjs` 的 tag 可省略，缺省从 `package.json` 推导 `v<version>`，脚本里不硬编码版本号。
+### 集成缺陷（装配层，单测绿但真机必坏）
+
+- **签到状态把「今天还没签」误判成 `ineligible`** → 宿主直接放弃领取，自动签到等于没做。改为内部 `pending` 语义：状态接口只能否决（`ineligible` 无权限 / `inactive` 未开启 / `done` 已签），未签一律继续 `POST /api/checkin`。新增集成测试（状态 `pending` → 必须真领到 `claimed`）。
+- **tool 钩子调签到模块的签名错位**：`fn({fetchImpl, jwt, ...})` 对 `checkinStatus(fetchImpl, jwt, {signal})` 位置参数，真机上 `fetchImpl` 收成对象、`jwt` 收成 `undefined`。改为位置参数并新增断言（JWT 必须到达请求头、`ctx.abort` 必须到达 fetch）。
+- **tool 凭据只走 `input.getAuth` / `client.auth.get`**：宿主契约只保证 `ctx` 有 `abort` / `directory`，缺注入时九个工具全部 `need_sign_in`。新增 `src/credstore.mjs` 三级兜底（注入 → `client.auth.get` → `plugin-auth.json` 只读、多账号按最近保存 / 账号精确匹配、坏 JSON 静默 null、绝不回写）。
+- **usage 超时把宿主取消和内部超时混为一谈**：15s 内部超时 `ctrl.abort()` 让 `merged.aborted` 为真，被 `isAbort()` 当成宿主取消抛出，`usage` 不再返回 `{error, windows}`，且 timeout Promise 的 reject 变成未处理拒绝直接杀进程。改为 `timedOut` 标记 + 只 await 一次 race + noop catch，搭车方拿错误但绝不写缓存。
+- **SSE 分帧断在 CRLF 的 `\r` 与 `\n` 之间**：末尾 `\r` 被当行尾提交，下一块开头的 `\n` 变成空行边界 → 事件被提前切断、错误帧漏检。未到 EOF 先扣住尾部 `\r`，EOF 再冲刷。
+
 ## 0.1.1 — 2026-12-13
 
 **修复致命协议错配：站点已停用 `/v1/chat/completions`，必须走 Responses API。**

@@ -1,0 +1,54 @@
+name: CI
+
+# 发布门的一部分：离线测试 + 自检必须在 Node 22/24 上全绿才允许打 tag。
+# 测试与自检都零联网（stub fetch），可以直接在 GitHub runner 上跑。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Windows runner 默认 cp1252/cp936 控制台，中文断言消息会乱码或被替换成 U+FFFD
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+  LANG: "en_US.UTF-8"
+  LC_ALL: "en_US.UTF-8"
+  NODE_OPTIONS: "--no-warnings"
+
+jobs:
+  test:
+    name: node ${{ matrix.node }} / windows
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # 控制台与文件输出统一 UTF-8，避免中文自检输出被截断成乱码
+      - name: Console to UTF-8
+        shell: pwsh
+        run: |
+          chcp 65001 > $null
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          "console: $([Console]::OutputEncoding.WebName)"
+
+      - name: node version
+        run: node --version
+
+      - name: npm test
+        run: npm test
+
+      - name: npm run check
+        run: npm run check

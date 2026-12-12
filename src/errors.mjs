@@ -26,22 +26,21 @@ export const CODES = {
   protocolMismatch: "protocol_mismatch",
 }
 
-// O9：Retry-After 鲁棒解析——数字秒透传封顶 60；非数字才试 HTTP-date；缺失/0/负/非法回退 60
-export function retryAfterSeconds(value, nowMs = Date.now()) {
+// O9：Retry-After 鲁棒解析——0 = 1 秒；数字封顶 60；非数字才试 HTTP-date；缺失/负/非法回退 60
+export function retryAfterSeconds(value, nowMs = Date.now(), fallback = 60) {
   const s = String(value ?? "").trim()
-  if (s !== "") {
-    if (/^\d+(?:\.\d+)?$/.test(s)) {
-      const n = Number(s)
-      if (n > 0) return Math.min(60, Math.max(1, Math.round(n)))
-    } else if (/[A-Za-z]{3}/.test(s)) {
-      const t = Date.parse(s)
-      if (Number.isFinite(t)) {
-        const sec = Math.ceil((t - nowMs) / 1000)
-        if (sec > 0) return Math.min(60, Math.max(1, sec))
-      }
+  const DEFAULT_FALLBACK = Number.isFinite(fallback) && fallback >= 0 ? Math.round(fallback) : 60
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s)
+    if (Number.isFinite(n) && n >= 0) return Math.min(60, Math.max(1, Math.round(n)))
+  } else if (s && /[A-Za-z]{3}/.test(s)) {
+    const t = Date.parse(s)
+    if (Number.isFinite(t)) {
+      const sec = Math.ceil((t - nowMs) / 1000)
+      if (sec > 0) return Math.min(60, Math.max(1, sec))
     }
   }
-  return 60
+  return DEFAULT_FALLBACK
 }
 
 export class ApiError extends Error {
@@ -71,7 +70,7 @@ export function errorResponseOf(error) {
 }
 
 const AUTH_FAIL = new Set([
-  "API_KEY_REQUIRED", "INVALID_API_KEY", "API_KEY_DISABLED", "USER_INACTIVE", "USER_NOT_FOUND",
+  "API_KEY_REQUIRED", "INVALID_API_KEY", "API_KEY_DISABLED", "USER_NOT_FOUND",
   "API_KEY_EXPIRED", "UNAUTHORIZED", "INVALID_TOKEN", "session_expired", "invalid_api_key",
 ])
 const RATE_CODES = new Set([
@@ -83,7 +82,7 @@ const BALANCE_CODES = new Set(["INSUFFICIENT_BALANCE", "SUBSCRIPTION_NOT_FOUND",
 const TRANSIENT_CODES = new Set(["API_KEY_AUTH_OVERLOADED", "billing_service_error"])
 // 站点停用旧协议：说明插件/客户端用错了接口族（Responses vs Chat Completions），不是用户请求有错
 const PROTOCOL_CODES = new Set(["chat_completions_disabled", "responses_disabled", "messages_disabled"])
-const MODEL_TEXT = /model\s+"?[^"]+"?\s+does not exist|not available for this group|model[_ ]not[_ ]found|模型不存在|模型不可用|unsupported model|model not supported/i
+const MODEL_TEXT = /model\s+"?[^"]+"?\s+(?:does not exist|is not available|not available)|not available for this group|model[_ ]not[_ ]found|模型不存在|模型不可用|unsupported model|model not supported/i
 
 // 把上游 code 映射到 HTTP 状态（SSE 里的 event:error 也需要它，因为那里没有 HTTP 状态）
 export function statusForCode(code, fallback = 0) {
@@ -121,10 +120,16 @@ export function asApiError(status, payload, { retryAfter } = {}) {
 
   // 认证失败必须是第一判据：401 的错误文案里偶尔也带 "model ... not available"，
   // 若先判模型级，会把失效 Key 当成模型问题 → 账号不换号、无限 401。
+  if (code === "USER_INACTIVE") {
+    return new ApiError(403, code, msg || "账号未激活", { signIn: "kept" })
+  }
+
   if (status === 401 || (AUTH_FAIL.has(code) && status !== 404)) {
     return new ApiError(401, CODES.sessionExpired, msg || "API Key 已失效，请重新登录 OmniAI", { signIn: "expired" })
   }
-
+  if (status === 400 && MODEL_TEXT.test(text)) {
+    return new ApiError(404, CODES.modelUnavailable, msg || "模型不可用", { signIn: "kept" })
+  }
   if (status === 404 || status === 0 || status === 200) {
     if (MODEL_TEXT.test(text)) return new ApiError(404, CODES.modelUnavailable, msg || "模型不可用")
   }
@@ -158,4 +163,46 @@ export function asApiError(status, payload, { retryAfter } = {}) {
   if (mapped === 403) return new ApiError(403, code || CODES.forbidden, msg || "无权访问", { signIn: "kept" })
   if (mapped === 503) return new ApiError(503, CODES.upstream, msg || "上游暂时不可用", { signIn: "kept" })
   return new ApiError(502, code || CODES.upstream, msg || "上游错误")
+}
+
+// 统一错误体读取：5s 空闲/总量上限 + 64KB 体积上限，任何路径不走裸 res.text()
+export async function readErrorBody(res, {
+  timeoutMs = 5_000,
+  maxBytes = 64 * 1024,
+} = {}) {
+  const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5_000
+  const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 64 * 1024
+  const reader = res?.body?.getReader?.()
+  if (!reader) return { text: "", truncated: false }
+  const chunks = []
+  let size = 0
+  let timer = null
+  let armed = false
+  const arm = () => {
+    if (armed) return
+    armed = true
+    timer = setTimeout(() => reader.cancel().catch(() => {}), ms)
+    timer.unref?.()
+  }
+  try {
+    while (true) {
+      arm()
+      const { value, done } = await reader.read()
+      if (timer) { clearTimeout(timer); timer = null; armed = false }
+      if (done) break
+      if (!value?.byteLength) continue
+      size += value.byteLength
+      if (size > cap) {
+        await reader.cancel().catch(() => {})
+        return { text: Buffer.concat(chunks, cap).toString("utf8"), truncated: true }
+      }
+      chunks.push(value)
+    }
+    return { text: Buffer.concat(chunks, size).toString("utf8"), truncated: false }
+  } catch {
+    await reader.cancel().catch(() => {})
+    return { text: Buffer.concat(chunks).toString("utf8"), truncated: true }
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }

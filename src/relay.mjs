@@ -1,34 +1,37 @@
-// 请求转发 —— 直连 Sub2API 网关（/v1），SSE 首帧错误守卫 + 流式看门狗 + 业务码归一
-//
+// 请求转发 —— 直连 Sub2API 网关（/v1）：立即返回响应头，SSE 错误在流内归一终止。
 // 关键事实：
-//   - 网关会把 Claude/Gemini 统一转成 OpenAI 形状；流式是标准 SSE，末尾透传 usage 帧
-//   - 错误也可能出现在 HTTP 200 的 SSE 里：`event: error` + data {"error":{type,code,message}}
-//     —— 必须在下发 200 之前 peek 首帧，否则宿主会把错误当正文（A1 头号灾难）
-//   - 静态 Key 的 401 = Key 失效；不重试 POST（重发 = 双倍计费）
-import {
-  ApiError, asApiError, errorResponse, errorResponseOf, retryAfterSeconds, CODES,
-} from "./errors.mjs"
+//   - 网关统一输出 OpenAI/Responses 形状；SSE 帧错误可能在 HTTP 200 里。
+//   - 不 peek 首帧：慢流/空流不会 504；错误帧在 streamThrough 内 controller.error()。
+//   - POST 不重试（重发 = 双倍计费）；出站头白名单，宿主 Key 绝不出站。
+import { ApiError, asApiError, errorResponse, errorResponseOf, retryAfterSeconds, readErrorBody, CODES } from "./errors.mjs"
 
-const TTFB_TIMEOUT_MS = Number(process.env.OMNIAI_TTFB_MS) || 60_000   // 等响应头的上限
-const IDLE_TIMEOUT_MS = Number(process.env.OMNIAI_IDLE_MS) || 120_000  // 两帧真实数据之间
-const PEEK_TIMEOUT_MS = Number(process.env.OMNIAI_PEEK_MS) || 20_000   // 首帧错误侦察预算
+const timeoutEnv = (name, fallback) => {
+  const n = Number(process.env[name])
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
+const TTFB_TIMEOUT_MS = timeoutEnv("OMNIAI_TTFB_MS", 60_000)     // 0 = 禁用
+const IDLE_TIMEOUT_MS = timeoutEnv("OMNIAI_IDLE_MS", 120_000)    // 0 = 禁用
+const TOTAL_TIMEOUT_MS = timeoutEnv("OMNIAI_TOTAL_MS", 15 * 60_000) // 0 = 禁用
 const IDLE_POLL_MS = 5_000
-const PEEK_MAX_BYTES = 64 * 1024
+const ERROR_BODY_MS = 5_000
+const ERROR_BODY_BYTES = 64 * 1024
+const CARRY_MAX = 1024 * 1024
 
 const BINARY_CT = /(image|audio|video|octet-stream|application\/pdf)/i
+const OUTBOUND_HEADERS = new Set(["content-type", "accept", "accept-language", "user-agent", "authorization"])
 
 function mappedFromHeaders(res, payload) {
-  return asApiError(res.status, payload, { retryAfter: retryAfterSeconds(res.headers.get("retry-after")) })
+  const raw = res.headers.get("retry-after")
+  return asApiError(res.status, payload, { retryAfter: raw === null ? undefined : retryAfterSeconds(raw) })
 }
 
 async function readJsonLoose(res) {
-  const text = await res.text().catch(() => "")
+  const { text } = await readErrorBody(res, { timeoutMs: ERROR_BODY_MS, maxBytes: ERROR_BODY_BYTES })
   try { return JSON.parse(text) } catch { return { message: text.slice(0, 800) } }
 }
 
-// 只在 200 的非流式路径用：解业务错误信封（OpenAI 形状的 {error:{...}}）
 async function sniffJson(res) {
-  const text = await res.text().catch(() => "")
+  const { text } = await readErrorBody(res, { timeoutMs: ERROR_BODY_MS, maxBytes: ERROR_BODY_BYTES })
   const headers = new Headers(res.headers)
   headers.delete("content-encoding")
   headers.delete("content-length")
@@ -43,174 +46,152 @@ async function sniffJson(res) {
   return repack()
 }
 
-// 解析已收完的 SSE 事件块，找错误帧
-// 两套协议都要认：
-//   · Chat Completions：`event: error` + data {error:{...}}（旧接口，站点已停用但仍做护栏）
-//   · Responses：`event: response.failed` + data {type:"response.failed",response:{error:{...}}}
-//                以及 `event: error` + data {type:"error",error:{...}} / {code,message}
-function errorFromSseBlock(block) {
-  const lines = block.split(/\r?\n/)
+// SSE 行状态机：LF / CRLF / CR-only 同一实现，EOF 冲刷 tail。
+// 关键边界：chunk 正好断在 CRLF 的 \r 与 \n 之间时，末尾 \r 绝不能当行尾提交
+// （否则下一块开头的 \n 会被误判成空行 → 事件被提前切断、错误帧漏检）。未到 EOF 先扣住 \r。
+export function splitSseFrames(buf, eof = false) {
+  const frames = []
+  let source = buf
+  let held = ""
+  if (!eof && source.endsWith("\r")) { source = source.slice(0, -1); held = "\r" }
+  let start = 0
+  let i = 0
+  while (i < source.length) {
+    if (source[i] === "\n") {
+      frames.push(source.slice(start, i + 1))
+      start = i + 1
+      i += 1
+    } else if (source[i] === "\r") {
+      const crlf = source[i + 1] === "\n"
+      frames.push(source.slice(start, i + (crlf ? 2 : 1)))
+      start = i + (crlf ? 2 : 1)
+      i = start
+    } else i += 1
+  }
+  let carry = source.slice(start) + held
+  if (eof && carry.trim()) { frames.push(carry); carry = "" }
+  return { frames, carry }
+}
+
+// 空行（不同换行风格）提交一个 SSE 事件；注释/字段行留在块内。
+export function collectSseEvents(carry, text, eof = false) {
+  const scanned = splitSseFrames(carry + text, eof)
+  const events = []
+  let block = ""
+  for (const frame of scanned.frames) {
+    const line = frame.replace(/(\r\n|\r|\n)$/, "")
+    if (line === "") {
+      if (block.trim()) events.push(block)
+      block = ""
+    } else block += frame
+  }
+  if (eof && block.trim()) events.push(block)
+  return { events, carry: scanned.carry, partial: eof ? "" : block }
+}
+
+const ERROR_EVENT_TYPES = new Set(["error", "response.failed"])
+const ERROR_STATUSES = new Set(["failed", "error"])
+
+// 只按 event 名/type 属于错误集合，或 response.status 属于错误集合判错；
+// 嵌套 error 对象不作为判错依据（completed/delta 帧可以携带任意元数据）。
+export function errorFromSseBlock(block) {
+  const lines = block.split(/\r\n|\r|\n/)
   let eventName = ""
   const dataLines = []
   for (const line of lines) {
     if (/^event:/.test(line)) eventName = line.slice(6).trim()
-    else if (/^data:/.test(line)) dataLines.push(line.slice(5).replace(/^ /, ""))
+    else if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""))
   }
   const raw = dataLines.join("\n")
   let payload = null
   try { payload = JSON.parse(raw) } catch { payload = null }
   const type = String(payload?.type ?? "")
-  const isErrorEvent = /^error$/i.test(eventName) || /^error$/i.test(type)
-  const isFailedEvent = /^response\.failed$/i.test(eventName) || type === "response.failed"
-  // Responses 把错误藏在 payload.response.error 里
+  const status = String(payload?.response?.status ?? "")
+  const isError = ERROR_EVENT_TYPES.has(eventName.toLowerCase())
+    || ERROR_EVENT_TYPES.has(type.toLowerCase())
+    || ERROR_STATUSES.has(status.toLowerCase())
+  if (!isError) return null
   const nested = payload && typeof payload === "object" ? (payload.response?.error ?? payload.error ?? null) : null
-  const hasError = !!(nested && typeof nested === "object")
-  if (!isErrorEvent && !isFailedEvent && !hasError) return null
-  // 有正文的帧就不是错误帧（delta 帧常带 response 对象，但 status 仍是 in_progress）
-  if (payload && (payload.choices || payload.delta)) return null
-  if (payload && type === "response.completed") return null
-  const shaped = {
+  const failed = /response\.failed/i.test(`${eventName} ${type}`)
+  return {
     error: {
-      type: String(nested?.type ?? (isFailedEvent ? "response_failed" : "stream_error")),
-      code: String(nested?.code ?? (isFailedEvent ? "response_failed" : "stream_error")),
+      type: String(nested?.type ?? (failed ? "response_failed" : "stream_error")),
+      code: String(nested?.code ?? (failed ? "response_failed" : "stream_error")),
       message: String(nested?.message ?? raw.slice(0, 400)),
     },
   }
-  return shaped
 }
 
-// 首帧侦察：最多 64KB / PEEK_TIMEOUT_MS；命中错误帧 → 抛 ApiError；否则把已读前缀交还流式转发
-async function peekSse(reader, res) {
-  const decoder = new TextDecoder()
-  let buf = ""
-  let bytes = 0
-  const deadline = Date.now() + PEEK_TIMEOUT_MS
-  while (!buf.includes("\n\n")) {
-    if (Date.now() > deadline) {
-      const err = new ApiError(504, CODES.upstream, "上游事件流首帧超时")
-      err.retryAfter = undefined
-      throw err
-    }
-    const read = reader.read()
-    const raced = await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new ApiError(504, CODES.upstream, "上游事件流首帧超时")), Math.max(1, deadline - Date.now()))
-      read.then((v) => { clearTimeout(t); resolve(v) }, (e) => { clearTimeout(t); reject(e) })
-    }).catch(async (error) => {
-      await reader.cancel().catch(() => {})
-      throw error
-    })
-    if (raced.done) break
-    buf += decoder.decode(raced.value, { stream: true })
-    bytes += raced.value?.byteLength ?? 0
-    if (bytes > PEEK_MAX_BYTES) break
-    const complete = buf.slice(0, buf.lastIndexOf("\n\n") + 2)
-    for (const block of complete.split(/\r?\n\r?\n/)) {
-      if (!block.trim()) continue
-      const payload = errorFromSseBlock(block)
-      if (payload) {
-        await reader.cancel().catch(() => {})
-        throw asApiError(0, payload)
-      }
-    }
+// peek/carry/errorFromSseBlock 共用同一分帧实现。
+export function scanSseError(carry, text, eof = false) {
+  const scanned = collectSseEvents(carry, text, eof)
+  for (const block of scanned.events) {
+    const shaped = errorFromSseBlock(block)
+    if (shaped) return { error: shaped, carry: scanned.carry + scanned.partial }
   }
-  // 把已读到的完整事件里的错误也查一遍（buf 里可能有多个事件）
-  const complete = buf.includes("\n\n") ? buf.slice(0, buf.lastIndexOf("\n\n") + 2) : ""
-  for (const block of complete.split(/\r?\n\r?\n/)) {
-    if (!block.trim()) continue
-    const payload = errorFromSseBlock(block)
-    if (payload) {
-      await reader.cancel().catch(() => {})
-      throw asApiError(0, payload)
-    }
-  }
-  return { reader, prefix: buf }
+  return { error: null, carry: scanned.carry + scanned.partial }
 }
 
-// 透传流 + 空闲看门狗 + 调用方取消穿透（取消对象必须是持锁的 reader，不是 locked body）
-function streamThrough(res, reader, prefix, signal) {
+// 立即流式：响应头不等首帧；错误帧在流内归一。空闲/总时长看门狗可禁用，取消必 cancel。
+function streamThrough(res, reader, signal) {
   const headers = new Headers(res.headers)
   headers.delete("content-length")
   headers.delete("content-encoding")
   headers.delete("transfer-encoding")
   const decoder = new TextDecoder()
-  let lastDataAt = Date.now()
+  const startedAt = Date.now()
+  let lastDataAt = startedAt
   let settled = false
   let ctrl
   let onAbort = null
-  // 跨 chunk 的事件状态：mid-stream 的 `event: error` 也必须被发现（不能当正文透传）
   let carry = ""
-  const watchdog = setInterval(() => {
-    if (Date.now() - lastDataAt > IDLE_TIMEOUT_MS && !settled) {
-      settled = true
-      clearInterval(watchdog)
-      reader.cancel().catch(() => {})
-      ctrl?.error(new ApiError(504, CODES.upstream, "上游事件流空闲超时"))
-    }
-  }, IDLE_POLL_MS); watchdog.unref?.()
-
-  const cleanup = () => {
-    clearInterval(watchdog)
-    if (onAbort && signal) signal.removeEventListener("abort", onAbort)
+  const fail = (err) => {
+    if (settled) return
+    settled = true
+    cleanup()
+    reader.cancel().catch(() => {})
+    ctrl?.error(err)
   }
+  const hasIdle = Number.isFinite(IDLE_TIMEOUT_MS) && IDLE_TIMEOUT_MS > 0
+  const hasTotal = Number.isFinite(TOTAL_TIMEOUT_MS) && TOTAL_TIMEOUT_MS > 0
+  const watchdog = (hasIdle || hasTotal) ? setInterval(() => {
+    if (settled) return
+    const now = Date.now()
+    if (hasTotal && now - startedAt > TOTAL_TIMEOUT_MS) fail(new ApiError(504, CODES.upstream, "上游事件流总时长超限"))
+    else if (hasIdle && now - lastDataAt > IDLE_TIMEOUT_MS) fail(new ApiError(504, CODES.upstream, "上游事件流空闲超时"))
+  }, IDLE_POLL_MS) : null
+  watchdog?.unref?.()
 
-  // 只在完整事件边界上找错误帧；返回 payload 或 null
-  const takeError = (text) => {
-    carry += text
-    const cut = carry.lastIndexOf("\n\n")
-    if (cut < 0) {
-      if (carry.length > 256 * 1024) carry = carry.slice(-64 * 1024)
-      return null
-    }
-    const complete = carry.slice(0, cut + 2)
-    carry = carry.slice(cut + 2)
-    for (const block of complete.split(/\r?\n\r?\n/)) {
-      if (!block.trim()) continue
-      const payload = errorFromSseBlock(block)
-      if (payload) return payload
-    }
-    return null
+  function cleanup() {
+    if (watchdog) clearInterval(watchdog)
+    if (onAbort && signal) signal.removeEventListener("abort", onAbort)
   }
 
   const stream = new ReadableStream({
     start(controller) {
       ctrl = controller
-      if (prefix) controller.enqueue(new TextEncoder().encode(prefix))
-      onAbort = () => {
-        if (settled) return
-        settled = true
-        cleanup()
-        reader.cancel().catch(() => {})
-        controller.error(new ApiError(499, CODES.requestCancelled, "请求已取消"))
-      }
-      if (signal?.aborted) return onAbort()
+      onAbort = () => fail(new ApiError(499, CODES.requestCancelled, "请求已取消"))
+      if (signal?.aborted) { onAbort(); return }
       signal?.addEventListener("abort", onAbort, { once: true })
       ;(async () => {
         try {
           while (!settled) {
             const { value, done } = await reader.read()
-            if (done) break
-            const text = decoder.decode(value, { stream: true })
-            // 只有真实数据帧续期；SSE 注释心跳（": ping"）不续期（否则半死流永不超时）
-            if (/^(?:data|event|id|retry):/m.test(text)) lastDataAt = Date.now()
-            const payload = takeError(text)
-            if (payload) {
-              settled = true
-              cleanup()
-              reader.cancel().catch(() => {})
-              controller.error(asApiError(0, payload))
-              return
+            if (done) {
+              const tail = scanSseError(carry, decoder.decode(), true)
+              if (tail.error) { fail(asApiError(0, tail.error)); return }
+              break
             }
+            const text = decoder.decode(value, { stream: true })
+            if (/^(?:data|event|id|retry):/m.test(text)) lastDataAt = Date.now()
+            if (carry.length + text.length > CARRY_MAX) carry = carry.slice(-64 * 1024)
+            const scanned = scanSseError(carry, text)
+            carry = scanned.carry
+            if (scanned.error) { fail(asApiError(0, scanned.error)); return }
             controller.enqueue(value)
           }
           if (!settled) { settled = true; cleanup(); controller.close() }
-        } catch (error) {
-          if (!settled) {
-            settled = true
-            cleanup()
-            reader.cancel().catch(() => {})
-            controller.error(error)
-          }
-        }
+        } catch (err) { fail(err) }
       })()
     },
     cancel(reason) {
@@ -224,31 +205,34 @@ function streamThrough(res, reader, prefix, signal) {
 
 export function createRelay({ fetchImpl, getAuth, tokenOf, baseURL, getHeaders = () => ({}) }) {
   async function rawFetch(url, init, token) {
-    const headers = new Headers(init?.headers ?? {})
-    for (const [k, v] of Object.entries(getHeaders())) headers.set(k, v)
-    // 宿主可能带自己的 authorization（网关 key），必须换成站点 Key
+    const headers = new Headers()
+    for (const [k, v] of new Headers(init?.headers ?? {})) {
+      if (OUTBOUND_HEADERS.has(k.toLowerCase())) headers.set(k, v)
+    }
+    for (const [k, v] of Object.entries(getHeaders())) {
+      if (OUTBOUND_HEADERS.has(k.toLowerCase())) headers.set(k, v)
+    }
+    // 宿主 authorization 永远换成站点 Key；cookie/origin/referer/x-forwarded-*/x-magpie-* 已不在白名单
     headers.delete("authorization")
-    headers.delete("x-api-key")
-    headers.delete("x-goog-api-key")
     if (token) headers.set("authorization", `Bearer ${token}`)
-    headers.delete("content-length")   // body 已被重读为字符串，长度由 fetch 重算
+    headers.delete("content-length")
     const outer = init?.signal
     const ctrl = new AbortController()
     const onOuterAbort = () => ctrl.abort(outer.reason)
     if (outer?.aborted) ctrl.abort(outer.reason)
     else if (outer) outer.addEventListener("abort", onOuterAbort, { once: true })
-    let timer
+    let timer = null
     const abortPromise = new Promise((_, reject) => {
       ctrl.signal.addEventListener("abort", () => reject(ctrl.signal.reason ?? new Error("aborted")), { once: true })
-      timer = setTimeout(() => ctrl.abort(new Error("upstream TTFB timeout")), TTFB_TIMEOUT_MS); timer.unref?.()
+      if (Number.isFinite(TTFB_TIMEOUT_MS) && TTFB_TIMEOUT_MS > 0) {
+        timer = setTimeout(() => ctrl.abort(new Error("upstream TTFB timeout")), TTFB_TIMEOUT_MS)
+        timer.unref?.()
+      }
     })
     try {
-      return await Promise.race([
-        fetchImpl(url, { ...init, headers, signal: ctrl.signal }),
-        abortPromise,
-      ])
+      return await Promise.race([fetchImpl(url, { ...init, headers, signal: ctrl.signal }), abortPromise])
     } finally {
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
       if (outer) outer.removeEventListener("abort", onOuterAbort)
     }
   }
@@ -261,18 +245,14 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, baseURL, getHeaders =
       return errorResponse(400, CODES.invalidRequest, "请求无法构造")
     }
     if (request.signal?.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
-
-    // 统一到站点基址：宿主可能给出任意 origin（baseURL/模型 api.url 都可能）
     const incoming = new URL(request.url)
     const path = incoming.pathname.startsWith("/v1/") ? incoming.pathname : `/v1${incoming.pathname}`
     const target = new URL(path + incoming.search, baseURL)
     const method = request.method
     const body = method === "GET" || method === "HEAD" ? undefined : await request.text()
-    const outbound = { method, headers: request.headers, body, signal: request.signal }
-
     let res
     try {
-      res = await rawFetch(target, outbound, token)
+      res = await rawFetch(target, { method, headers: request.headers, body, signal: request.signal }, token)
     } catch (error) {
       if (request.signal?.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
       if (/timeout/i.test(String(error?.message ?? ""))) {
@@ -280,23 +260,10 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, baseURL, getHeaders =
       }
       return errorResponse(503, CODES.upstream, `连接 OmniAI 失败：${error?.message ?? error}`, { "x-magpie-sign-in": "kept" })
     }
-
-    if (!res.ok) {
-      const payload = await readJsonLoose(res)
-      return errorResponseOf(mappedFromHeaders(res, payload))
-    }
-
+    if (!res.ok) return errorResponseOf(mappedFromHeaders(res, await readJsonLoose(res)))
     const ct = (res.headers.get("content-type") ?? "").toLowerCase()
     if (ct.includes("text/event-stream")) {
-      if (!res.body) return res
-      const reader = res.body.getReader()
-      try {
-        const { reader: r, prefix } = await peekSse(reader, res)
-        return streamThrough(res, r, prefix, request.signal)
-      } catch (error) {
-        if (error instanceof ApiError) return errorResponseOf(error)
-        return errorResponse(502, CODES.upstream, `上游事件流异常：${error?.message ?? error}`, { "x-magpie-sign-in": "kept" })
-      }
+      return res.body ? streamThrough(res, res.body.getReader(), request.signal) : res
     }
     if (BINARY_CT.test(ct)) return res
     return sniffJson(res)

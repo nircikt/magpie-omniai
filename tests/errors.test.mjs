@@ -1,12 +1,13 @@
 // 错误映射表 —— 状态码是宿主 failover 的唯一依据
 import test from "node:test"
 import assert from "node:assert/strict"
-import { asApiError, retryAfterSeconds, statusForCode, CODES } from "../src/errors.mjs"
+import { asApiError, retryAfterSeconds, statusForCode, readErrorBody, CODES } from "../src/errors.mjs"
 
-test("Retry-After：数字封顶 60、HTTP-date 换算、缺失/0/负/垃圾回退 60", () => {
+test("Retry-After：数字封顶 60、0→1、HTTP-date 换算、缺失/负/垃圾回退 60", () => {
   assert.equal(retryAfterSeconds("12"), 12)
   assert.equal(retryAfterSeconds("120"), 60)
-  assert.equal(retryAfterSeconds("0"), 60)
+  assert.equal(retryAfterSeconds("0"), 1)
+  assert.notEqual(retryAfterSeconds("0"), 60)
   assert.equal(retryAfterSeconds("-3"), 60)
   assert.equal(retryAfterSeconds("abc"), 60)
   assert.equal(retryAfterSeconds(null), 60)
@@ -16,7 +17,7 @@ test("Retry-After：数字封顶 60、HTTP-date 换算、缺失/0/负/垃圾回�
 })
 
 test("401 认证码集合覆盖站点真实码", () => {
-  for (const code of ["API_KEY_REQUIRED", "INVALID_API_KEY", "API_KEY_DISABLED", "USER_INACTIVE", "USER_NOT_FOUND", "API_KEY_EXPIRED"]) {
+  for (const code of ["API_KEY_REQUIRED", "INVALID_API_KEY", "API_KEY_DISABLED", "USER_NOT_FOUND", "API_KEY_EXPIRED"]) {
     const err = asApiError(401, { code, message: "x" })
     assert.equal(err.status, 401, code)
     assert.equal(err.signIn, "expired", code)
@@ -99,4 +100,24 @@ test("站点停用 chat/completions（chat_completions_disabled）→ 400 protoc
 
 test("协议码无 HTTP 状态时（SSE 帧）也按 400 推断，不落 502", () => {
   assert.equal(statusForCode("chat_completions_disabled"), 400)
+})
+
+test("USER_INACTIVE → 403 kept，不再误判账号过期", () => {
+  const err = asApiError(401, { code: "USER_INACTIVE", message: "inactive" })
+  assert.equal(err.status, 403)
+  assert.equal(err.signIn, "kept")
+})
+
+test("400 + model not available 文案 → 404 模型级", () => {
+  const err = asApiError(400, { error: { code: "invalid_request_error", message: "model xxx is not available in this group" } })
+  assert.equal(err.status, 404)
+  assert.equal(err.code, CODES.modelUnavailable)
+})
+
+test("readErrorBody 有 64KB 上限并截断", async () => {
+  const big = "x".repeat(70 * 1024)
+  const res = new Response(big, { status: 500, headers: { "content-type": "text/plain" } })
+  const result = await readErrorBody(res, { timeoutMs: 5_000, maxBytes: 64 * 1024 })
+  assert.equal(result.truncated, true)
+  assert.ok(result.text.length <= 64 * 1024)
 })

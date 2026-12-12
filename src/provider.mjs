@@ -26,6 +26,7 @@ export const ICON = createRequire(import.meta.url)("../package.json").magpie.ico
 
 // capabilities.input/output 五类布尔；只写 {text:true} 会被 models.dev 投票误判
 export const TEXT_ONLY = { text: true, image: false, audio: false, video: false, pdf: false }
+const MULTIMODAL = { ...TEXT_ONLY, image: true }
 
 // 静态兜底模型：站点的真实目录必须登录后才能读（/v1/models 401、/groups/available 401），
 // 因此这里**不编造任何模型 id**——未登录时卡片显示 0 个模型，登录后由 /v1/models 动态填充。
@@ -41,36 +42,83 @@ export function isSafeModelId(id) {
   return /^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$/.test(s)
 }
 
-// 从 id 推导能力位。网关不返回能力信息，这里只做保守的家族判断：
-//   - 多模态：主流订阅模型（claude/gpt-4o/gpt-5/gemini/grok-*-vision）支持图片；其余按纯文本
-//   - reasoning：带 thinking/reason/o3/o4/r1/qwq 字样的模型
-// 判错只影响 UI 徽章与是否允许传图，不会改上游接受的 id。
-const VISION = /(vision|-vl|gemini|claude|gpt-4o|gpt-4\.1|gpt-5|grok-4|o3|o4)/i
-const REASONING = /(thinking|reason|o[34]-|deepseek-r1|qwq|gpt-5\.[1-9])/i
+// 能力家族表替掉脆弱正则。匹配按“更长、更具体的前缀优先”，避免 gpt-5 抢走 gpt-5-image。
+// 每行只表达厂商/家族层面的已知事实；未知 id 一律保守：image=false、reasoning=false、toolcall=false。
+// attachment 不与 image 同源：只有明确支持文件/PDF 输入的家族才打开，默认 false。
+const BASE_FAMILIES = [
+  // OpenAI GPT-6 / GPT-6.1：订阅侧多模态 + 推理 + 工具；这两条是 F7 的硬断言目标。
+  { match: /^gpt-6\.1(?:\b|[-:_/])/i, image: true, reasoning: true, toolcall: true },
+  { match: /^gpt-6(?:\b|[-:_/])/i, image: true, reasoning: true, toolcall: true },
+  // GPT-5.x（含 gpt-5.1/5.2/5.4/5.6-sol 等）：多模态 + 推理 + 工具。
+  { match: /^gpt-5(?:\b|[-._:/])/i, image: true, reasoning: true, toolcall: true },
+  // GPT-4.1 / GPT-4o：多模态 + 工具，推理只在明确的 reasoning 变体上打开。
+  { match: /^gpt-4\.1(?:\b|[-:_/])/i, image: true, toolcall: true },
+  { match: /^gpt-4o(?:\b|[-:_/])/i, image: true, toolcall: true },
+  // OpenAI o 系列推理模型：o1/o3/o4/o5（o3-mini 等同样计入）；图片只给 o3/o4/o5 的多模态变体，
+  // 这里保守起见按家族只开 reasoning + toolcall，image 交给更具体的 vision 标签族。
+  { match: /^o[1345](?:\b|[-:_/])/i, reasoning: true, toolcall: true },
+  // Anthropic Claude：Opus/Sonnet/Haiku 4.x/3.x 均多模态；近期号段带推理与工具。
+  { match: /^claude-/i, image: true, reasoning: true, toolcall: true },
+  // Google Gemini：原生多模态 + 推理 + 工具（含 gemini-3-pro@001 这类带 @ 后缀的 id）。
+  { match: /^gemini-/i, image: true, reasoning: true, toolcall: true },
+  // xAI Grok：grok-4 / grok-3 及其 vision 变体按多模态 + 推理 + 工具覆盖。
+  { match: /^grok-/i, image: true, reasoning: true, toolcall: true },
+  // 明确带视觉/多模态标签的其它家族：只开 image，不臆测 reasoning。
+  { match: /(?:^|[-:_/])(?:vl|vision|multimodal|omni)(?:$|[-:_/])/i, image: true },
+  // 明确推理标签：覆盖 deepseek-r1、qwq、*-thinking、*-reasoning 等。
+  { match: /(?:^|[-:_/])(?:thinking|reasoning|reason|r1|qwq)(?:$|[-:_/])/i, reasoning: true },
+  // 明确工具模型标签：只给有标签的未知家族开 toolcall。
+  { match: /(?:^|[-:_/])(?:tool|tools|function|fc)(?:$|[-:_/])/i, toolcall: true },
+]
+
+const FAMILY_TABLE = BASE_FAMILIES
 
 export function capabilitiesOf(id) {
-  const image = VISION.test(id)
+  const s = String(id ?? "").trim()
+  let caps = { image: false, reasoning: false, toolcall: false, attachment: false }
+  for (const family of FAMILY_TABLE) {
+    if (!family.match.test(s)) continue
+    caps = {
+      image: caps.image || family.image === true,
+      reasoning: caps.reasoning || family.reasoning === true,
+      toolcall: caps.toolcall || family.toolcall === true,
+      attachment: caps.attachment || family.attachment === true,
+    }
+  }
   return {
-    input: { ...TEXT_ONLY, image },
+    input: { ...(caps.image ? MULTIMODAL : TEXT_ONLY) },
     output: { ...TEXT_ONLY },
-    reasoning: REASONING.test(id),
-    attachment: image,     // 附件能力与图片同源；文件/PDF 一律不宣称
-    toolcall: true,        // 网关对 chat/completions 统一支持 tools（平台不支持的端点直接 404，不会静默丢弃）
+    reasoning: caps.reasoning,
+    attachment: caps.attachment,  // 附件/PDF 默认 false，不与 image 同源
+    toolcall: caps.toolcall,      // 未知家族保守 false
   }
 }
 
-// 统一产模型条目：静态(config)与动态(provider.models)共用，避免两处字段漂移
+function freeOf(def) {
+  // free 的语义是“是否消耗这份订阅额度”，不是 rate===0。本网关的目录按 Key 分组路由，
+  // /v1/models 不返回 free 字段，所以只能从显式声明推导；未知一律 false（不宣称免费），
+  // 不硬编码所有模型 false：上游将来给 free/metadata.free/price===0 时能自然跟随。
+  if (typeof def?.free === "boolean") return def.free
+  if (typeof def?.metadata?.free === "boolean") return def.metadata.free
+  if (def?.pricing?.free === true || def?.metadata?.pricing?.free === true) return true
+  return false
+}
+
+// 统一产模型条目：静态(config)与动态(provider.models)共用，避免两处字段漂移。
+// 两个位置两种形态（宿主 0.1.5560 契约）：
+//   config 静态 → modalities 数组 + 顶层 tool_call；
+//   provider.models 动态 → capabilities 五类布尔 + 顶层 toolcall。
+// 当前两条路径用同一个 modelEntry 同时产出两种形态，测试锁会逐字段钉住，防宿主漂移时静默失效。
 export function modelEntry(def, { dynamic = false } = {}) {
-  const topToolKey = dynamic ? "toolcall" : "tool_call"
   const caps = capabilitiesOf(def.id)
   const entry = {
     id: def.id,
     name: def.name || def.id,
     api: { id: def.id, url: BASE, npm: SDK },
     status: "active",
-    [topToolKey]: caps.toolcall,
+    [dynamic ? "toolcall" : "tool_call"]: caps.toolcall,
     attachment: caps.attachment,
-    free: false,                                   // 订阅/额度制，不是免费模型
+    free: freeOf(def),
     // 上下文长度：网关不返回，绝不编造（缺失 = 宿主按未知处理，不会提前截断）
     capabilities: {
       reasoning: caps.reasoning,

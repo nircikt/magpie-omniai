@@ -105,6 +105,11 @@ export async function refreshJwt(fetchImpl, refreshToken, { signal } = {}) {
 
 export const me = (fetchImpl, jwt, opts = {}) => apiCall(fetchImpl, "/auth/me", { jwt, ...opts })
 export const listKeys = (fetchImpl, jwt, opts = {}) => apiCall(fetchImpl, "/keys", { jwt, ...opts })
+export const announcements = (fetchImpl, jwt, opts = {}) => apiCall(fetchImpl, "/announcements", { jwt, ...opts })
+export const redeem = (fetchImpl, jwt, body, opts = {}) => apiCall(fetchImpl, "/redeem", { method: "POST", jwt, body, ...opts })
+export const referralSummary = (fetchImpl, jwt, opts = {}) => apiCall(fetchImpl, "/referrals/summary", { jwt, ...opts })
+export const updateKey = (fetchImpl, jwt, id, patch, opts = {}) =>
+  apiCall(fetchImpl, `/keys/${encodeURIComponent(String(id))}`, { method: "PUT", jwt, body: patch, ...opts })
 export const availableGroups = (fetchImpl, jwt, opts = {}) => apiCall(fetchImpl, "/groups/available", { jwt, ...opts })
 export const subscriptionProgress = (fetchImpl, jwt, opts = {}) => apiCall(fetchImpl, "/subscriptions/progress", { jwt, ...opts })
 

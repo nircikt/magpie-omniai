@@ -3,7 +3,10 @@
 // See references/battle-tested.md V1: never claim "merged / tagged / installed"
 // without this passing with exit 0.
 //
-//   node scripts/verify-release.mjs <repoDir> <tag> [magpieSpecSubstring]
+//   node scripts/verify-release.mjs <repoDir> [tag] [magpieSpecSubstring]
+//
+//   tag 可省略：缺省取 package.json 的 version 拼成 v<version>（版本单一真源，
+//   脚本里不硬编码版本号；tag 与 package.json 不一致仍然判失败）。
 //
 // Checks, all against live state:
 //   1. working tree clean
@@ -20,11 +23,22 @@ import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
-const [repoDir, tag, specNeedle] = process.argv.slice(2)
-if (!repoDir || !tag) {
-  console.error("usage: node scripts/verify-release.mjs <repoDir> <tag> [magpieSpecSubstring]")
+const [repoDir, tagArg, specNeedle] = process.argv.slice(2)
+if (!repoDir) {
+  console.error("usage: node scripts/verify-release.mjs <repoDir> [tag] [magpieSpecSubstring]")
   process.exit(2)
 }
+
+// 版本从 package.json 推导，tag 只是外部声明：两者不一致由第 3 步判失败
+let pkg
+try {
+  pkg = JSON.parse(readFileSync(join(repoDir, "package.json"), "utf8"))
+} catch (e) {
+  console.error("cannot read package.json in " + repoDir + ": " + String(e.message).split("\n")[0])
+  process.exit(2)
+}
+const tag = tagArg || `v${pkg.version}`
+console.log(`repo ${repoDir} · tag ${tag}（package.json ${pkg.version}）`)
 
 const fails = []
 const ok = (m) => console.log("  ok   " + m)
@@ -48,7 +62,6 @@ try { tagSha = git("rev-list", "-n1", tag) } catch { bad("tag missing locally: "
 check(tagSha === head, `HEAD ${head.slice(0, 7)} == ${tag} ${tagSha.slice(0, 7)}`)
 
 console.log("== 3. version agrees ==")
-const pkg = JSON.parse(readFileSync(join(repoDir, "package.json"), "utf8"))
 const want = tag.replace(/^v/, "")
 check(pkg.version === want, `package.json ${pkg.version} == ${want}`)
 

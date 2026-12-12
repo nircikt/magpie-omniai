@@ -263,3 +263,96 @@ test("provider 声明 Responses API（@ai-sdk/openai），否则会打已停用�
   await plugin.config(cfg)
   assert.equal(cfg.provider.omniai.npm, "@ai-sdk/openai")
 })
+
+const TOOL_NAMES = [
+  "omniai_usage", "omniai_models", "omniai_checkin_status", "omniai_checkin",
+  "omniai_announcements", "omniai_redeem", "omniai_key_list", "omniai_key_update",
+  "omniai_points_summary",
+]
+
+test("tool 同包钩子：九个工具短名注册，JSON Schema 与写操作确认标记齐全", async () => {
+  const plugin = await OmniAIPlugin({ client: {} }, { fetch: async () => json({}) })
+  assert.ok(plugin.tool && typeof plugin.tool === "object")
+  assert.deepEqual(Object.keys(plugin.tool).sort(), [...TOOL_NAMES].sort())
+  for (const name of TOOL_NAMES) {
+    const tool = plugin.tool[name]
+    assert.ok(tool.description && typeof tool.description === "string", name)
+    assert.equal(tool.args.type, "object", name)
+    assert.equal(tool.args.additionalProperties, false, name)
+    assert.ok(tool.args.properties && typeof tool.args.properties === "object", name)
+    assert.equal(typeof tool.execute, "function", name)
+  }
+  assert.equal(plugin.tool.omniai_redeem.needConfirm, true)
+  assert.equal(plugin.tool.omniai_key_update.needConfirm, true)
+  assert.deepEqual(plugin.tool.omniai_redeem.args.required, ["code"])
+})
+
+async function rejectionOf(promise) {
+  try { await promise } catch (error) { return error }
+  assert.fail("expected rejection")
+}
+
+test("tool execute：Key 类读工具走网关，JWT 类工具纯 Key 返回 need_sign_in", async () => {
+  const calls = []
+  const fetchImpl = router({
+    "GET /v1/usage": (_u, init) => {
+      calls.push(["usage", init.headers.authorization])
+      return json({ success: true, data: { balance: 12.5, today: { used: 1 } } })
+    },
+    "GET /v1/models": () => json({ object: "list", data: [{ id: "gpt-6-astra" }] }),
+    "GET /api/v1/announcements": () => json(env([{ id: 1, title: "hi" }])),
+    "GET /api/v1/referrals/summary": () => json(env({ points: 3 })),
+  })
+  const auth = { type: "api", key: "sk-tool-0001" }
+  let current = auth
+  const plugin = await OmniAIPlugin({ getAuth: async () => current }, { fetch: fetchImpl })
+  plugin._internal.resetCatalogCache()
+  const usage = await plugin.tool.omniai_usage.execute({}, {})
+  assert.deepEqual(usage, { ok: true, usage: { balance: 12.5, today: { used: 1 } } })
+  const models = await plugin.tool.omniai_models.execute({}, {})
+  assert.deepEqual(models, { ok: true, count: 1, models: ["gpt-6-astra"] })
+  assert.equal(calls[0][1], "Bearer sk-tool-0001")
+
+  current = { type: "api", key: "sk-tool-0001", access: "jwt-tool", expires: Date.now() + 600_000 }
+  const jwtPlugin = plugin
+  const announcements = await jwtPlugin.tool.omniai_announcements.execute({ limit: 5 }, {})
+  assert.deepEqual(announcements, { ok: true, count: 1, announcements: [{ id: 1, title: "hi" }] })
+  const points = await jwtPlugin.tool.omniai_points_summary.execute({}, {})
+  assert.deepEqual(points, { ok: true, summary: { points: 3 } })
+
+  for (const name of ["omniai_checkin_status", "omniai_checkin", "omniai_redeem", "omniai_key_list", "omniai_key_update"]) {
+    current = auth
+    const err = await rejectionOf(plugin.tool[name].execute(name === "omniai_redeem" ? { code: "X" } : name === "omniai_key_update" ? { id: 1, name: "n" } : {}, {}))
+    assert.equal(err.code, "need_sign_in", name)
+  }
+})
+
+test("tool execute：写操作带确认标记，Key 列表脱敏，redeem/update 发正确方法与路径", async () => {
+  const calls = []
+  const fetchImpl = router({
+    "GET /api/v1/keys": () => json(env([{ id: 7, name: "cli", key: "sk-plaintext-0009", status: "active" }])),
+    "POST /api/v1/redeem": (_u, init) => { calls.push(["POST", "/api/v1/redeem", JSON.parse(init.body)]); return json(env({ ok: true })) },
+    "PUT /api/v1/keys/7": (_u, init) => { calls.push(["PUT", "/api/v1/keys/7", JSON.parse(init.body)]); return json(env({ ok: true })) },
+  })
+  const auth = { type: "api", key: "sk-tool-0002", access: "jwt-tool-2", expires: Date.now() + 600_000 }
+  const plugin = await OmniAIPlugin({ getAuth: async () => auth }, { fetch: fetchImpl })
+
+  const keys = await plugin.tool.omniai_key_list.execute({}, {})
+  assert.equal(keys.count, 1)
+  assert.equal(keys.keys[0].hasKey, true)
+  assert.equal(JSON.stringify(keys).includes("sk-plaintext-0009"), false)
+
+  assert.equal(plugin.tool.omniai_redeem.needConfirm, true)
+  const redeem = await plugin.tool.omniai_redeem.execute({ code: "CARD-1" }, {})
+  assert.deepEqual(redeem, { ok: true, result: { ok: true } })
+  assert.deepEqual(calls[0], ["POST", "/api/v1/redeem", { code: "CARD-1" }])
+
+  assert.equal(plugin.tool.omniai_key_update.needConfirm, true)
+  const updated = await plugin.tool.omniai_key_update.execute({ id: 7, name: "renamed" }, {})
+  assert.deepEqual(updated, { ok: true, result: { ok: true } })
+  assert.deepEqual(calls[1], ["PUT", "/api/v1/keys/7", { name: "renamed" }])
+
+  const bad = await rejectionOf(plugin.tool.omniai_key_update.execute({ id: 7 }, {}))
+  assert.equal(bad.code, "invalid_args")
+})
+
