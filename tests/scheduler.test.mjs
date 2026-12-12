@@ -33,6 +33,18 @@ after(() => {
   for (const d of dirs) { try { rmSync(d, { recursive: true, force: true }) } catch { /* 已清 */ } }
 })
 
+test('standalone in-flight deadline settles before a child process exits', () => {
+  const directory = tmp()
+  const moduleUrl = new URL('../src/scheduler.mjs', import.meta.url).href
+  const code = `import {createCheckinRunner} from ${JSON.stringify(moduleUrl)};
+    const r=createCheckinRunner({directory:${JSON.stringify(directory)},getAuth:()=>({key:'fixture-deadline',access:'fixture-access'}),jwtStillValid:()=>true,timeoutMs:20,
+      status:(_f,_j,{signal})=>new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(Object.assign(new Error('timeout'),{name:'AbortError'})))),claim:()=>{throw Error('unexpected')}});
+    const out=await r.tick();if(out.outcome!=='failed')process.exitCode=2;else console.log('settled');`
+  const result = spawnSync(process.execPath,['--input-type=module','-e',code],{encoding:'utf8',timeout:3000})
+  assert.equal(result.status,0,result.stderr)
+  assert.match(result.stdout,/settled/)
+})
+
 const validJwt = () => true
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 

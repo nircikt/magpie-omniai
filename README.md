@@ -71,15 +71,16 @@ magpie provider on omniai           # 登录后才会出现这个 provider
 `auth.checkin` 钩子由 magpie 原生调度；插件另提供可选的 10 分钟巡检。默认关闭，在 Plugin options 中显式开启：
 
 ```powershell
-magpie plugin options omniai '{"autoCheckin":true}'
+magpie plugin options magpie-omniai '{"autoCheckin":true}'
 ```
 
-关闭用 `magpie plugin options omniai '{"autoCheckin":false}'`。这是 JSON 选项值，不是 schema；设置前保留其他已有选项，避免整份覆盖。
+关闭用 `magpie plugin options magpie-omniai '{"autoCheckin":false}'`。这是 JSON 选项值，不是 schema；设置前保留其他已有选项，避免整份覆盖。
 
 - 巡检间隔 10 分钟，失败退避 30 分钟；按站点北京时间日界与 `next_reset_at` 判断下次资格。
 - 同日账本 + 跨进程锁防止重复提交；只有明确 `pending` 才 POST，状态不明不猜、不重发写请求。
 - **只在 magpie 常驻进程运行期间有效**；magpie 关闭时不签到，也不是 Windows 系统计划任务。短命 CLI 进程通过持久账本/锁避免重复提交，不能代替常驻调度。
 - 多账号必须精确选择账号；无明确选择时停止，不按“最近保存”自动换号。可用 `checkinAccount:"omniai#槽位"` 固定自动签到账号；工具用 `account` 参数，宿主有明确账号上下文时沿用该槽位。
+- 宿主可能为浏览器 OAuth 导入新增槽位，同时保留原纯 Key 槽；从 `magpie plugin list --json` 的账号记录确认槽位，然后设置 `{"autoCheckin":true,"checkinAccount":"omniai#槽位"}`。兑换工具传同一 `account`。
 - 签到、工具、额度与宿主续期共享 refresh 协调。轮换先保存插件自持会话副本，再尝试宿主写回；副本按账号/Key/登录代际绑定，宿主写回失败如实标记 `degraded`。API Key 始终保留。
 
 - 站点账号登录：`GET /api/checkin/status` 判断今天是否已签，未签则 `POST /api/checkin`；站点信封用数字 `code`，`claimCheckin`/`checkinStatus` 来自 `src/checkin.mjs`，结果如实上报（`claimed/done/ineligible/inactive/failed`）。状态接口只能**否决**（无权限 `ineligible`、未开启 `inactive`、已签 `done`），只有明确 `checked_in:false` 或 `can_checkin:true` 才 `pending`；空 `{}`/资格字段缺失返回 `failed`，不自动领取。金额用严格数值读取，缺值不谎称领取成功。

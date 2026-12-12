@@ -14,7 +14,7 @@ const json = (obj, status = 200, headers = {}) =>
 
 // ---------- 1. manifest ----------
 // 目标版本单一真源在 package.json；verify-release.mjs 由它推导 tag，不硬编码版本号。
-const TARGET_VERSION = "0.3.0"
+const TARGET_VERSION = "0.3.1"
 
 check(pkg.type === "module", "package.json type=module")
 check(pkg.version === TARGET_VERSION, `package.json 版本 = ${TARGET_VERSION}（实际 ${pkg.version}）`)

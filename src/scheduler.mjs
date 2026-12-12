@@ -252,8 +252,8 @@ export function createCheckinRunner({
       if (stopSignal.aborted) ctrl.abort()
       else stopSignal.addEventListener("abort", onStop, { once: true })
     }
+    // In-flight work owns a referenced deadline; only idle loop timers are unref'ed.
     const timer = setTimeout(() => ctrl.abort(), timeoutMs)
-    if (typeof timer?.unref === "function") timer.unref()
     try {
       return await fn(ctrl.signal)
     } finally {

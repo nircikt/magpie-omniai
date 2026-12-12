@@ -40,7 +40,7 @@
 - 旧 chat/completions 路线：站点 400 `chat_completions_disabled`，勿回退。
 
 ## NEXT
-第3轮修复审查已收口：基线240/241；最新281/281、check328/328。三路子代理结果已集成：LevelDB seq墓碑、scheduler锁内ensure/degraded、sidecar代际绑定非阻塞锁；主集成补精确槽位、并发重登保护、refresh缓存身份隔离、Key额度保留、兑换48s预算。下一步发布v0.3.0并装机，CLI导入浏览器会话，启用autoCheckin并验证宿主工具与余额。
+v0.3.0 bf3d2fa已发布装机，verify-release 0fail（含字节指纹），provider test responses✓，SSE 200/DONE/OK/无error。会话槽omniai#mmi9kd已导入，Key保持；autoCheckin=true/checkinAccount精确绑定，真实账本done到次日午夜；宿主历史/签到工具成功、余额1601.76。CI Node22的deadline unref导致256pass/25cancelled已修；Node22.23.5与24.21.0现各282/282、check全绿。下一步发布装机0.3.1、CI全绿、清理。
 - 当前宿主0.1.5560；BUG#1未复发；4份配置备份时间戳20261213-041625。
 - 最新281/281、check328/328（15测试文件）；无host写回跨工厂恢复、并发重登、基础槽宿主续期、非阻塞sidecar锁、degraded缓存不覆Key均已回归。
 - 真机只读导入校验通过：1枚本站浏览器候选，refresh存在、Key归属一致；余额1658.7497694。真实历史1条；今日done，streak2，nextReset=2026-12-14T00:00:00+08:00。尚未宿主导入；无新兑换码所以无兑换POST。

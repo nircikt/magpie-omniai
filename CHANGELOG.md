@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — 2026-12-13
+
+- 修复 Node 22 CI：在途签到/续期的截止计时器保持引用，避免 Promise 尚未完成时事件循环提前退出（0.3.0 CI 256 pass / 25 cancelled；非业务断言失败）。空闲巡检定时器仍 unref。
+- 装机导入会话成功且 Key 指纹保持：宿主为 OAuth 会话新增账号槽，自动签到需显式 checkinAccount，工具需 account；原 API Key 槽保留。
+- 修正文档 Plugin options 选择器：使用插件包名 `magpie-omniai` 或完整安装 spec，不使用 provider id `omniai`。
+- Node 22.23.5 与 Node 24.21.0 全量各 282/282、0 cancelled；两环境自检全绿。增加独立子进程截止回归防止 event-loop 假绿。
+
 ## 0.3.0 — 2026-12-13
 
 ### 新增
