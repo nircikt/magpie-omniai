@@ -52,10 +52,18 @@ label input{width:100%}
 #status{margin:8px 0 0;font-size:12px;white-space:pre-line;overflow-wrap:anywhere}
 #history{margin:8px 0 0;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--soft);font-size:12px;color:var(--muted);white-space:pre-line;overflow-wrap:anywhere}
 #history:empty{display:none}
-/* provider-card entry: one form row, host rhythm */
-.entry{padding:0}
-.entry .bar{margin:0;gap:8px;flex-wrap:wrap}
-.entry .lbl{flex:none;font-size:12.5px;color:var(--muted)}
-.entry input{flex:1 1 140px;min-width:0}
-.entry button{flex:none}
-.entry #status{margin:6px 0 0;padding:0;border:0;background:none}
+/* provider-card entry: wide rectangular field on row 1, actions on row 2.
+   .entry sits on <body>, so its padding must be declared on body.entry —
+   a bare .entry rule would outrank the body padding and glue content to the
+   card edges. The field must not set width:100%: as a grid item that resolves
+   against the row and pushes the button out of the track. */
+body.entry{padding:8px 10px 10px}
+.entry .bar{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:10px;row-gap:14px;margin:0;align-items:center}
+.entry input{width:auto;min-width:0;height:34px;border-radius:4px;padding:0 12px}
+.entry #entry-redeem{height:34px;min-width:64px;border-radius:4px}
+.entry .entry-actions{grid-column:1/-1;display:flex;align-items:center;gap:10px}
+.entry button{flex:none;height:32px;border-radius:6px}
+.entry #entry-checkin{min-width:96px}
+.entry #open{color:var(--faint)}
+.entry #open:hover:not(:disabled){color:var(--text)}
+.entry #status{margin:8px 0 0;padding:0;border:0;background:none}

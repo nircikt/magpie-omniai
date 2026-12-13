@@ -2,11 +2,11 @@
 
 把 [sub.omniai.cc](https://sub.omniai.cc)（**Sub2API** 网关，站点版本 0.2.18）接进 magpie 的 provider 插件：用站点签发的 API Key 反代 `https://sub.omniai.cc/v1`，并补齐额度、自动签到、同包工具、模型目录与流式协议的完整契约。
 
-当前版本 **0.3.10**。
+当前版本 **0.3.11**。
 
-## 0.3.10 的能力与限制一览
+## 0.3.11 的能力与限制一览
 
-| 能力 | 0.2.0 的实际情况 | 限制 |
+| 能力 | 实际情况 | 限制 |
 |---|---|---|
 | 聊天协议 | **只走 Responses API**：`POST /v1/responses`（provider 声明 `@ai-sdk/openai`） | 站点已停用 `/v1/chat/completions`（400 `chat_completions_disabled`），`/v1/messages` 该分组 403；换回 chat 兼容族必然全 400 |
 | 额度：纯 Key | 支持。`GET /v1/usage` 是**纯 Key 可读**的额度端点：余额、今日用量、`model_stats` 都能读 | 只有 Key 与分组维度，看不到订阅窗口的分组名 |

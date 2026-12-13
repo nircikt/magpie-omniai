@@ -9,11 +9,18 @@
 (async () => {
   const status = document.getElementById("status")
   const code = document.getElementById("code")
-  const fit = () => {
+  const post = () => {
     try {
       const h = Math.ceil(document.body.getBoundingClientRect().height)
-      parent.postMessage({ magpie: 1, method: "size", params: { height: Math.max(34, Math.min(140, h)) } }, "*")
+      parent.postMessage({ magpie: 1, method: "size", params: { height: Math.max(34, Math.min(160, h)) } }, "*")
     } catch {}
+  }
+  // The host applies the height asynchronously; post once now, once after layout,
+  // and once after fonts settle so a two-row entry is never clipped.
+  const fit = () => {
+    post()
+    requestAnimationFrame(post)
+    setTimeout(post, 250)
   }
   try {
     await magpie.ready
