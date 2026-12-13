@@ -124,7 +124,18 @@ export function asApiError(status, payload, { retryAfter } = {}) {
     return new ApiError(403, code, msg || "账号未激活", { signIn: "kept" })
   }
 
-  if (status === 401 || (AUTH_FAIL.has(code) && status !== 404)) {
+  // 200/无状态信封的数字业务码（400–599）升格为同名 HTTP 状态（R4-06）：
+  // {code:429}→429+Retry-After、{code:401}→401+expired，与字符串码同族同口径；
+  // code:200 不在升格区间，仍按失败信封归一（B1 口径不变）。必须先于认证分支，
+  // 升格出的 401 才能走 expired 语义。
+  if ((status === 200 || status === 0) && /^\d{3}$/.test(code)) {
+    const n = Number(code)
+    if (n >= 400 && n < 600) status = n
+  }
+
+  // 403 是 Key/分组/订阅的状态错误：保留 403 kept，不升格 401（R4-02，README 行 2）；
+  // API_KEY_EXPIRED 等认证码只在真 401 / 无 HTTP 状态（SSE）时才标 expired。
+  if (status === 401 || (AUTH_FAIL.has(code) && status !== 404 && status !== 403)) {
     return new ApiError(401, CODES.sessionExpired, msg || "API Key 已失效，请重新登录 OmniAI", { signIn: "expired" })
   }
   if (status === 400 && MODEL_TEXT.test(text)) {
@@ -187,7 +198,9 @@ export async function readErrorBody(res, {
       timedOut = true
       reader.cancel().catch(() => {})
     }, ms)
-    timer.unref?.()
+    // 看门狗必须持住事件循环（不 unref）：Node22 上挂起的 reader.read() 不持引用，
+    // unref 后循环先于护栏退出，整个读取永挂（第四轮 Node22 矩阵 9 例取消实证）。
+    // finally/读毕都会 clearTimeout，不会拖住正常退出。
   }
   try {
     while (true) {

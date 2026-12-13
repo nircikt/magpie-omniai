@@ -38,11 +38,22 @@ export function workDir(directory) {
 export const statePath = (directory) => join(workDir(directory), STATE_FILE)
 export const ledgerPath = (directory) => join(workDir(directory), LEDGER_FILE)
 
-export function readState(path) {
+export function readStateInfo(path) {
+  let raw
+  try { raw = readFileSync(path, "utf8") } catch (error) {
+    if (error?.code === "ENOENT") return { state: {}, present: false, corrupt: false }
+    if (error?.code === "EISDIR" || error?.code === "ENOTDIR") return { state: {}, present: false, corrupt: false, io: error.code }
+    return { state: {}, present: true, corrupt: true }
+  }
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8"))
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
-  } catch { return {} }   // 坏 JSON 当空账本，绝不据此判定「已领」
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return { state: parsed, present: true, corrupt: false }
+    return { state: {}, present: true, corrupt: true }
+  } catch { return { state: {}, present: true, corrupt: true } }
+}
+
+export function readState(path) {
+  return readStateInfo(path).state
 }
 
 export function writeState(path, state) {
@@ -66,17 +77,73 @@ export function appendLedger(path, row) {
   } catch { return false }
 }
 
+// 从 append-only 账本重建「某身份在 day 已领」的最新证据行（claimed/done）。
+// 坏行/读失败保守跳过；绝不把损坏账本当空账本授权 POST。day 用 periodCoversDay 兼容遗留月键。
+export function recoverLedgerClaim(path, identities, day) {
+  let text
+  try { text = readFileSync(path, "utf8") } catch { return null }
+  const ids = new Set(Array.isArray(identities) ? identities : [identities])
+  let best = null
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue
+    let row
+    try { row = JSON.parse(line) } catch { continue }
+    if (!row || typeof row !== "object" || Array.isArray(row)) continue
+    if (!ids.has(row.account)) continue
+    if (row.event !== "claimed" && row.event !== "done") continue
+    if (!periodCoversDay(row.day, day)) continue
+    best = row
+  }
+  return best
+}
+
+// 损坏 state 重建底表（复审 R4-7）：从 append-only 账本把「今日已领」的每个账号都还原成
+// done 条目，避免只写当前账号而抹掉其他账号 → 其他账号下一轮重复 POST。
+// 无账本证据的账号本就没有今日已领记录，重新领取是合法的，不算重复。
+export function rebuildStateFromLedger(path, day, nowMs) {
+  const base = {}
+  let text
+  try { text = readFileSync(path, "utf8") } catch { return base }
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue
+    let row
+    try { row = JSON.parse(line) } catch { continue }
+    if (!row || typeof row !== "object" || Array.isArray(row)) continue
+    if (typeof row.account !== "string" || !row.account) continue
+    if (row.event !== "claimed" && row.event !== "done") continue
+    if (!periodCoversDay(row.day, day)) continue
+    base[row.account] = {
+      lastClaimDay: day,
+      sitePeriodKey: typeof row.day === "string" && row.day ? row.day : day,
+      lastOutcome: "done",
+      nextAttemptAt: nextBeijingMidnight(nowMs),
+      ...(row.credit !== undefined && row.credit !== null ? { credit: row.credit } : {}),
+      ...(row.streak !== undefined && row.streak !== null ? { streak: row.streak } : {}),
+    }
+  }
+  return base
+}
+
 function hashKey(value) {
   return createHash("sha256").update(String(value)).digest("hex").slice(0, 12)
 }
 
+// 首个非空（trim 后）值：metadata.uid='' 必须回退顶层 uid，而不是 ?? 保留空串再掉到 key 哈希，
+// 否则同账号 uid 有/无/空形状分裂出不同账号键（复审 R4-6，与 normalizedUid 同口径）。
+function firstNonEmpty(...values) {
+  for (const v of values) {
+    if (v !== undefined && v !== null && String(v).trim()) return String(v).trim()
+  }
+  return ""
+}
+
 // 账号键：优先站点 uid，退回 Key/邮箱的哈希。日志与账本只出现哈希，绝不落邮箱/Key/JWT 原文。
 export function accountKeyOf(auth) {
-  const uid = auth?.metadata?.uid ?? auth?.uid
-  if (uid !== undefined && uid !== null && String(uid).trim()) return `uid:${String(uid).trim()}`
+  const uid = firstNonEmpty(auth?.metadata?.uid, auth?.uid)
+  if (uid) return `uid:${uid}`
   const key = String(auth?.key ?? "").trim()
   if (key) return `key:${hashKey(key)}`
-  const email = String(auth?.metadata?.email ?? auth?.accountId ?? "").trim().toLowerCase()
+  const email = firstNonEmpty(auth?.metadata?.email, auth?.accountId).toLowerCase()
   if (email) return `email:${hashKey(email)}`
   return "default"
 }
@@ -87,6 +154,13 @@ export function lockKeyOf(auth) {
   const key = String(auth?.key ?? "").trim()
   if (key) return `key:${hashKey(key)}`
   return accountKeyOf(auth)
+}
+
+// 邮箱/accountId 哈希镜像：uid+key 记录与 email-only 记录（无 key/uid）形状不同，
+// 但同账号必须共享身份与凭据锁别名，否则身份集互不相交 → 无串行 → 双 POST。
+export function emailKeyOf(auth) {
+  const email = firstNonEmpty(auth?.metadata?.email, auth?.accountId).toLowerCase()
+  return email ? `email:${hashKey(email)}` : null
 }
 
 // 账号/凭据互斥锁带等待预算：并发通道（host hook 与 scheduler）串行化而非立即跳过，
@@ -112,14 +186,28 @@ export function nextBeijingMidnight(nowMs = Date.now()) {
 
 function parseWhen(value) {
   if (typeof value !== "string" || !value.trim()) return null
-  const ms = Date.parse(value)
+  let s = value.trim()
+  // 站点基于北京时间：无偏移的 datetime 一律按 +08:00 解释，避免随宿主 TZ 漂移；
+  // 已带偏移（±HH:MM/±HHMM）或 Z 的保持原样；纯日期（无时间部分）不动。
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)) {
+    s = `${s.replace(" ", "T")}+08:00`
+  }
+  const ms = Date.parse(s)
   return Number.isFinite(ms) ? ms : null
+}
+
+// 站点 period_key 可能是月键（YYYY-MM）等非日粒度；权威闸门按北京日。
+// 旧版把站点键写进 lastClaimDay 的遗留月键条目覆盖其下所有日，同样不得重复 POST。
+function periodCoversDay(key, day) {
+  if (typeof key !== "string" || typeof day !== "string" || !key || !day) return false
+  if (key === day) return true
+  return /^\d{4}-\d{2}$/.test(key) && day.startsWith(`${key}-`)
 }
 
 // 是否该发起本轮（含 status）：同一天已领/已确认无资格 → 否；退避未到 → 否
 export function isDue({ entry = {}, periodKey, nowMs = Date.now() }) {
-  if (entry?.lastClaimDay && entry.lastClaimDay === periodKey) return false
-  if (entry?.ineligibleDay && entry.ineligibleDay === periodKey) return false
+  if (periodCoversDay(entry?.lastClaimDay, periodKey)) return false
+  if (periodCoversDay(entry?.ineligibleDay, periodKey)) return false
   const next = Number(entry?.nextAttemptAt ?? 0)
   if (Number.isFinite(next) && next > nowMs) return false
   return true
@@ -128,8 +216,8 @@ export function isDue({ entry = {}, periodKey, nowMs = Date.now() }) {
 // 两个别名都作权威闸门：优先同日已领，其次无资格，最后取更晚的退避；旧形状遗留条目不能漏判。
 function entryOf(state, identities, periodKey) {
   const entries = identities.map((id) => state[id]).filter((e) => e && typeof e === "object" && !Array.isArray(e))
-  const selected = entries.find((e) => e.lastClaimDay === periodKey)
-    ?? entries.find((e) => e.ineligibleDay === periodKey)
+  const selected = entries.find((e) => periodCoversDay(e.lastClaimDay, periodKey))
+    ?? entries.find((e) => periodCoversDay(e.ineligibleDay, periodKey))
     ?? entries.sort((a, b) => (Number(b.nextAttemptAt) || 0) - (Number(a.nextAttemptAt) || 0))[0]
   return { ...selected }
 }
@@ -313,15 +401,18 @@ export function createCheckinRunner({
 
   // 写时重读 + 独立 state 短锁：tick 开头的快照跨网络 await 已陈旧，
   // 整份写回会抹掉其它 scope/进程期间写入的账号条目（丢更新 → 重复巡检/丢退避）。
-  async function persist(_state, entry, identities) {
+  async function persist(_state, entry, identities, baseOverride = null) {
     for (let attempt = 0; attempt < 20; attempt++) {
       const lock = acquireLock(directory, "state-rmw", { now, staleMs: 5_000 })
       if (lock.ok) {
         try {
+          // 损坏重建底表 baseOverride 携带账本还原的全账号条目；但隔离 rename 与拿锁之间
+          // 他账号可能已新写 state，必须锁内重读 fresh 再 merge，绝不无条件替换抹掉并发新写（复审 R4-7）。
           const fresh = readState(sPath)
+          const merged = baseOverride ? { ...baseOverride, ...fresh } : fresh
           // One atomic state write commits the uid entry and stable credential alias together.
-          for (const identity of identities) fresh[identity] = entry
-          return writeState(sPath, fresh)
+          for (const identity of identities) merged[identity] = entry
+          return writeState(sPath, merged)
         } finally { releaseLock(lock) }
       }
       await new Promise((resolve) => setTimeout(resolve, 25))
@@ -346,29 +437,85 @@ export function createCheckinRunner({
 
     const account = accountKeyOf(auth)
     const credential = lockKeyOf(auth)
-    const identities = [...new Set([account, credential])]
+    const emailMirror = emailKeyOf(auth)
+    // 邮箱镜像并入身份集：uid+key 与 email-only 两种记录形状据此相交，串行后共享账本防双 POST。
+    const identities = [...new Set([account, credential, emailMirror].filter(Boolean))]
     // 先判资格，再在锁内统一判退避/已领并补齐旧版账本镜像；不发额外 status。
     if (!hasSiteSession(auth)) return { skipped: "no_site_session", account }
 
     const localDay = beijingDay(nowMs)
     let entry
 
+    // 锁超预算/不可用：绝不返回无 outcome 的裸 skipped（宿主契约会改写成 failed 且丢原因）。
+    // held → 重读 state+账本：今日已领给 done（带宿主字段）；否则 failed+inProgress+指路查询。
+    // 非 held（lock_io 等持久错误）→ failed，但不谎称 inProgress（并非另一通道在领）。
+    const lockedOutcome = (reason) => {
+      if (reason === "held") {
+        const fresh = readStateInfo(sPath).state
+        const e = entryOf(fresh, identities, localDay)
+        const row = recoverLedgerClaim(lPath, identities, localDay)
+        if (periodCoversDay(e.lastClaimDay, localDay) || row) {
+          const fields = hostFields(e)
+          if (row) {
+            if (fields.credit === undefined && row.credit !== undefined && row.credit !== null) fields.credit = row.credit
+            if (fields.streak === undefined && row.streak !== undefined && row.streak !== null) fields.streak = row.streak
+          }
+          return { skipped: "locked", outcome: "done", account, periodKey: localDay, reason, ...fields }
+        }
+        return { skipped: "locked", outcome: "failed", inProgress: true, account, periodKey: localDay, reason, message: "另一通道正在领取本日签到，结果尚未落账；请稍后重新查询签到状态，勿重复领取" }
+      }
+      return { skipped: "locked", outcome: "failed", account, periodKey: localDay, reason, message: `签到互斥锁不可用（${reason}），本轮跳过` }
+    }
+
     // 互斥键 = 资源粒度（账号+日），不是 scope：同一账号经两个槽位（omniai 与 omniai#slot）
     // 并发巡检时，scope 锁互不排斥会双发领取 POST。账号锁 + 锁内重读 isDue 才保证同日只领一次。
     // 带等待预算：host hook 与 scheduler 并发时后手等到锁释放再重读，得「已领」结论而非静默跳过。
     const lock = await acquireWait(directory, `account-${account}`, { now, staleMs: lockStaleMs, waitMs: lockWaitMs })
-    if (!lock.ok) return { skipped: "locked", account, reason: lock.reason }
+    if (!lock.ok) return lockedOutcome(lock.reason)
     try {
       // 凭据锁（Key 优先的稳定身份）：同账号异记录形状（uid 有/无）accountKeyOf 会分裂，
-      // 锁只负责串行：后手还必须读取同一个 credential 账本。顺序固定 account→cred 防死锁。
+      // 锁只负责串行：后手还必须读取同一个 credential 账本。顺序固定 account→cred→email 防死锁。
       const cred = await acquireWait(directory, `cred-${credential}`, { now, staleMs: lockStaleMs, waitMs: lockWaitMs })
-      if (!cred.ok) return { skipped: "locked", account, reason: cred.reason }
+      if (!cred.ok) return lockedOutcome(cred.reason)
+      let emailLock = null
       try {
-      // 拿到锁后重读 uid 与 credential 两个账本；任一形状已完成/退避，都不能再发 status/POST。
-      state = readState(sPath)
+      // 邮箱镜像凭据锁：email-only 记录（credential=email）与 uid+key 记录据此串行；email 永远最后拿。
+      if (emailMirror && emailMirror !== credential) {
+        const el = await acquireWait(directory, `cred-${emailMirror}`, { now, staleMs: lockStaleMs, waitMs: lockWaitMs })
+        if (!el.ok) return lockedOutcome(el.reason)
+        emailLock = el
+      }
+      // 拿到锁后重读账本；损坏绝不等同空账本（否则授权重复 POST）：账本有今日已领→重建 done，
+      // 无证据→fail closed 写退避，绝不 POST/status。
+      const info = readStateInfo(sPath)
+      state = info.state
+      if (info.corrupt) {
+        // 复审 R4-7：损坏文件先原子搬走隔离（保留证据），重建底表从账本还原全部今日已领账号，
+        // 绝不从空 {} 起步只写当前账号而抹掉其他账号 → 其他账号下一轮重复 POST。
+        try { renameSync(sPath, `${sPath}.corrupt-${nowMs}`) } catch { /* 隔离失败不阻断重建 */ }
+        const rebuiltBase = rebuildStateFromLedger(lPath, localDay, nowMs)
+        const row = recoverLedgerClaim(lPath, identities, localDay)
+        if (row) {
+          entry = {
+            lastClaimDay: localDay,
+            sitePeriodKey: typeof row.day === "string" && row.day ? row.day : localDay,
+            lastOutcome: "done",
+            nextAttemptAt: nextBeijingMidnight(nowMs),
+            ...(row.credit !== undefined && row.credit !== null ? { credit: row.credit } : {}),
+            ...(row.streak !== undefined && row.streak !== null ? { streak: row.streak } : {}),
+          }
+          const persisted = await persist(state, entry, identities, rebuiltBase)
+          if (!persisted) log("checkin: persist degraded state=false")
+          return { skipped: "not_due", outcome: "done", account, periodKey: localDay, persisted, degraded: true, recovered: true, ...hostFields(entry) }
+        }
+        entry = { lastOutcome: "state_corrupt", lastAttemptAt: nowMs, nextAttemptAt: nowMs + retryMs }
+        const persisted = await persist(state, entry, identities, rebuiltBase)
+        if (!persisted) log("checkin: persist degraded state=false")
+        return { skipped: "state_corrupt", outcome: "failed", account, periodKey: localDay, persisted, degraded: true, message: "本地签到状态文件损坏且账本无今日已领记录，本轮保守跳过；请稍后重试" }
+      }
       entry = entryOf(state, identities, localDay)
       if (!isDue({ entry, periodKey: localDay, nowMs })) {
-        const done = entry.lastClaimDay === localDay
+        const done = periodCoversDay(entry.lastClaimDay, localDay)
         // 补齐缺失镜像（旧版只有 uid 条目）：一次原子写，不产生第二个重复周期。
         const persisted = await persist(state, entry, identities)
         return {
@@ -438,13 +585,15 @@ export function createCheckinRunner({
       const resetAt = parseWhen(summary.nextResetAt) ?? parseWhen(st?.until)
 
       if (st?.outcome === "done") {
-        entry.lastClaimDay = periodKey
+        entry.lastClaimDay = localDay
+        entry.sitePeriodKey = periodKey
         entry.nextAttemptAt = resetAt ?? nextBeijingMidnight(nowMs)
         entry.lastOutcome = "done"
         // 保留宿主契约读数，后续同日 tick 的 done 结论仍带 streak/until/message。
         Object.assign(entry, hostFields({ ...st, summary: undefined }))
         const ledgerPersisted = appendLedger(lPath, {
-          t: new Date(nowMs).toISOString(), account, event: "done", day: periodKey,
+          t: new Date(nowMs).toISOString(), account, event: "done", day: localDay,
+          ...(periodKey !== localDay ? { sitePeriodKey: periodKey } : {}),
           ...(st?.streak !== undefined && st?.streak !== null ? { streak: st.streak } : {}),
         })
         const persisted = await persist(state, entry, identities)
@@ -453,30 +602,49 @@ export function createCheckinRunner({
         return { outcome: "done", account, periodKey, ...hostFields(st), persisted, ledgerPersisted, degraded: degraded || sessionDegraded }
       }
       if (st?.outcome === "ineligible") {
-        entry.ineligibleDay = periodKey
+        entry.ineligibleDay = localDay
+        entry.sitePeriodKey = periodKey
         entry.lastOutcome = "ineligible"
         entry.nextAttemptAt = resetAt ?? nextBeijingMidnight(nowMs)
         const persisted = await persist(state, entry, identities)
         if (!persisted) log("checkin: persist degraded state=false")
-        return { outcome: "ineligible", account, periodKey, persisted, degraded: !persisted || sessionDegraded }
+        return { outcome: "ineligible", account, periodKey, persisted, degraded: !persisted || sessionDegraded, ...hostFields(st) }
       }
       if (st?.outcome !== "pending") {
-        // inactive / failed / 未知 outcome：一律退避，绝不 POST
+        // inactive / failed / 未知 outcome：一律退避，绝不 POST；透传厂商 message（L4）。
         const outcome = st?.outcome === "inactive" ? "inactive" : "failed"
         entry.lastOutcome = st?.outcome === "inactive" ? "inactive" : (st?.outcome ?? "unknown")
         entry.lastAttemptAt = nowMs
         entry.nextAttemptAt = nowMs + retryMs
         const persisted = await persist(state, entry, identities)
         if (!persisted) log("checkin: persist degraded state=false")
-        return { outcome, account, periodKey, persisted, degraded: !persisted || sessionDegraded }
+        return { outcome, account, periodKey, persisted, degraded: !persisted || sessionDegraded, ...hostFields(st) }
       }
 
-      // 只有明确 pending 才领取
+      // 只有明确 pending 才领取。跟踪「已派发」：claim POST 一旦发出，取消/失败结果未知，
+      // A dispatched claim must not bare-skipped-abort (next tick would re-POST); persist bounded backoff + ledger row like redeem.
       let result = null
+      let dispatched = false
+      const trackedFetch = (...a) => { const r = fetchImpl(...a); dispatched = true; return r }
       try {
-        result = await callWithTimeout((signal) => claim(fetchImpl, jwt, { signal }))
+        result = await callWithTimeout((signal) => claim(trackedFetch, jwt, { signal }))
       } catch (error) {
-        if (stopSignal?.aborted) return { skipped: "aborted", account }
+        if (stopSignal?.aborted) {
+          if (!dispatched) return { skipped: "aborted", account }   // 派发前取消：确定未发出，可安全跳过
+          // 已派发后取消：结果未知。写有界退避 + append-only 账本行，绝不 claimed/done。
+          entry.lastOutcome = "ambiguous"
+          entry.lastAttemptAt = nowMs
+          entry.nextAttemptAt = nowMs + retryMs
+          const ambiguousLedger = appendLedger(lPath, { t: new Date(nowMs).toISOString(), account, event: "ambiguous", day: localDay })
+          const persisted = await persist(state, entry, identities)
+          const degraded = !persisted || !ambiguousLedger
+          if (degraded) log(`checkin: persist degraded state=${persisted} ledger=${ambiguousLedger}`)
+          return {
+            ambiguous: true, inProgress: true, dispatched: true, outcome: "failed", account, periodKey: localDay,
+            persisted, ledgerPersisted: ambiguousLedger, degraded: degraded || sessionDegraded,
+            message: "领取请求已发出但被取消，结果未知；请稍后查询签到状态收敛，勿重复领取",
+          }
+        }
         result = { outcome: "failed", message: String(error?.code ?? error?.name ?? "claim error") }
       }
       const outcome = String(result?.outcome ?? "failed")
@@ -484,17 +652,21 @@ export function createCheckinRunner({
       entry.lastAttemptAt = nowMs
       let ledgerPersisted = null
       if (outcome === "claimed" || outcome === "done") {
-        entry.lastClaimDay = String(result?.periodKey || periodKey)
+        const siteClaimKey = String(result?.periodKey || periodKey)
+        entry.lastClaimDay = localDay
+        entry.sitePeriodKey = siteClaimKey
         entry.nextAttemptAt = parseWhen(result?.until) ?? resetAt ?? nextBeijingMidnight(nowMs)
         if (outcome === "claimed") entry.lastCredit = result?.credit ?? null
         Object.assign(entry, hostFields(result))
         ledgerPersisted = appendLedger(lPath, {
-          t: new Date(nowMs).toISOString(), account, event: outcome, day: entry.lastClaimDay,
+          t: new Date(nowMs).toISOString(), account, event: outcome, day: localDay,
+          ...(siteClaimKey !== localDay ? { sitePeriodKey: siteClaimKey } : {}),
           ...(result?.credit !== undefined && result?.credit !== null ? { credit: result.credit } : {}),
           ...(result?.streak !== undefined && result?.streak !== null ? { streak: result.streak } : {}),
         })
       } else if (outcome === "ineligible") {
-        entry.ineligibleDay = periodKey
+        entry.ineligibleDay = localDay
+        entry.sitePeriodKey = periodKey
         entry.nextAttemptAt = resetAt ?? nextBeijingMidnight(nowMs)
       } else {
         // failed / inactive / 其它：退避，不当成已领
@@ -504,11 +676,12 @@ export function createCheckinRunner({
       const degraded = !persisted || ledgerPersisted === false
       if (degraded) log(`checkin: persist degraded state=${persisted} ledger=${ledgerPersisted}`)
       return {
-        outcome, account, periodKey: entry.lastClaimDay ?? periodKey, persisted, degraded: degraded || sessionDegraded,
+        outcome, account, periodKey: entry.sitePeriodKey ?? periodKey, persisted, degraded: degraded || sessionDegraded,
         ...hostFields(result),
         ...(ledgerPersisted !== null ? { ledgerPersisted } : {}),
       }
       } finally {
+        if (emailLock) releaseLock(emailLock)
         releaseLock(cred)
       }
     } finally {
@@ -612,4 +785,19 @@ export function stopAutoCheckin(scope) {
   if (handle?.stop) handle.stop()
 }
 
-export const SCHEDULER_EXPORTS = ["workDir", "statePath", "ledgerPath", "readState", "writeState", "appendLedger", "accountKeyOf", "lockKeyOf", "nextBeijingMidnight", "isDue", "lockPath", "acquireLock", "releaseLock", "createCheckinRunner", "startAutoCheckin", "stopAutoCheckin"]
+// stopAutoCheckinForDirectory(directory)：停掉该配置目录下所有 scope 的循环（含 kickoff）。
+// 关闭 autoCheckin / 改 checkinAccount 时只停当前 scope 会泄漏前任 scope 的循环（旧账号仍在跑）。
+// 返回实际停掉的循环数，便于宿主/测试核对。
+export function stopAutoCheckinForDirectory(directory) {
+  const dirKey = workDir(directory)
+  const map = loopMap()
+  let stopped = 0
+  for (const handle of [...map.values()]) {
+    if (handle?.directory === dirKey) {
+      try { handle.stop(); stopped++ } catch { /* 旧句柄已失效 */ }
+    }
+  }
+  return stopped
+}
+
+export const SCHEDULER_EXPORTS = ["workDir", "statePath", "ledgerPath", "readState", "readStateInfo", "writeState", "appendLedger", "recoverLedgerClaim", "rebuildStateFromLedger", "accountKeyOf", "lockKeyOf", "emailKeyOf", "nextBeijingMidnight", "isDue", "lockPath", "acquireLock", "releaseLock", "createCheckinRunner", "startAutoCheckin", "stopAutoCheckin", "stopAutoCheckinForDirectory"]

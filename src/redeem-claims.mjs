@@ -47,6 +47,24 @@ export function acquireClaim(directory, account, code) {
   return { ok: true, path }
 }
 
+// 同一账号的多个稳定身份（uid 账本键 + Key 凭据键）必须一起占位：只按 accountKeyOf 落一份时，
+// 「uid 有/无」两种记录形状会各拿一份 claim，同码端到端双 POST（签到侧早已双身份防同一分裂）。
+// 任一身份被阻止即整体阻止，并回收本次刚建立的占位（确定未派发，可安全释放）。
+export function acquireClaimForIdentities(directory, identities, code) {
+  const unique = [...new Set((Array.isArray(identities) ? identities : [identities]).filter((id) => typeof id === "string" && id))]
+  if (!unique.length) return { ok: false, reason: "claim_io", paths: [] }
+  const paths = []
+  for (const identity of unique) {
+    const claim = acquireClaim(directory, identity, code)
+    if (!claim.ok) {
+      for (const path of paths) settleClaim(path, "failed_definite")
+      return { ...claim, paths: [] }
+    }
+    paths.push(claim.path)
+  }
+  return { ok: true, path: paths[0], paths }
+}
+
 // state: "success"（保留，永久阻止同码重提）| "failed_definite"（确定未发出/确定被拒 → 释放可重试）。
 // 返回 false 表示落盘/释放失败：调用方必须如实上报（claim 仍 pending），不得静默吞掉。
 export function settleClaim(path, state) {

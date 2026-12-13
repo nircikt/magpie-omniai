@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { acquireLock, releaseLock, workDir } from "./scheduler.mjs"
 import { jwtUsable } from "./auth.mjs"
 import { mergeRefreshedAuth } from "./session.mjs"
+import { normalizedUid } from "./session-store.mjs"
 import { refreshJwt } from "./omniai-api.mjs"
 
 const GLOBAL_KEY = Symbol.for("magpie-omniai.session-manager.v1")
@@ -24,23 +25,36 @@ const INDEX_CLEANUP_LIMIT = 128
 const indexPath = (directory) => join(workDir(directory), INDEX_FILE)
 const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v)
 const validEntry = (v) => isObject(v) && typeof v.access === "string" && !!v.access && Number.isFinite(v.at) && v.at >= 0
-const liveEntry = (v, now) => validEntry(v) && v.at <= now && now - v.at <= INDEX_TTL_MS
+// 保留集（供主文件重写）：有效且未超 TTL；未来条目 now-at<0 必保留，只按 TTL/文件年龄回收（R4-3）。
+// Retained set (for main rewrite): valid and within TTL; future entries are kept, reclaimed only by TTL/age.
+const retainedEntry = (v, now) => validEntry(v) && now - v.at <= INDEX_TTL_MS
+// 收养视图：在保留集之上再要求 at<=now —— 不提前收养未来条目。
+// Adoption view: retained AND at<=now —— never adopt a future entry early.
+const liveEntry = (v, now) => retainedEntry(v, now) && v.at <= now
 // 同一毫秒的冲突按内容作稳定仲裁，和目录枚举顺序、主文件/sidecar 位置无关。
 const entryOrder = (v) => JSON.stringify([v.refresh ?? "", v.access, v.expires ?? 0])
-function mergeIndex(idx, parsed, now) {
+function mergeInto(target, parsed, now, predicate) {
   if (!isObject(parsed)) return
   for (const [k, v] of Object.entries(parsed)) {
-    if (!liveEntry(v, now)) continue
-    const old = idx[k]
+    if (!predicate(v, now)) continue
+    const old = target[k]
     if (!old || v.at > old.at || (v.at === old.at && entryOrder(v) > entryOrder(old))) {
-      idx[k] = { access: v.access, refresh: v.refresh, expires: v.expires ?? 0, at: v.at }
+      target[k] = { access: v.access, refresh: v.refresh, expires: v.expires ?? 0, at: v.at }
     }
   }
 }
-function readIndexSnapshot(directory, now = Date.now()) {
-  const idx = Object.create(null)
+// memory 非空＝省略 directory 的实例内存模式：只读写该对象，绝不触碰宿主路径（R4-4）。
+// memory non-null = omitted-directory instance-memory mode: touch only this object, never host paths.
+function readIndexSnapshot(directory, now = Date.now(), memory = null) {
+  const idx = Object.create(null)   // 收养视图（仅活条目）/ adoption view (live only)
+  const all = Object.create(null)   // 保留集（含未来，供重写）/ retained set (incl future, for rewrite)
   const compact = []
   const expired = []
+  if (memory) {
+    mergeInto(idx, memory, now, liveEntry)
+    mergeInto(all, memory, now, retainedEntry)
+    return { idx, all, compact, expired }
+  }
   const dir = workDir(directory)
   let names = []
   try { names = readdirSync(dir).sort() } catch { /* 目录尚未建立 */ }
@@ -51,7 +65,8 @@ function readIndexSnapshot(directory, now = Date.now()) {
       if (name.startsWith(PENDING_PREFIX)) {
         const parsed = JSON.parse(readFileSync(path, "utf8"))
         if (isObject(parsed)) {
-          mergeIndex(idx, parsed, now)
+          mergeInto(idx, parsed, now, liveEntry)
+          mergeInto(all, parsed, now, retainedEntry)
           // 未来时间戳不参与收养，亦不提前删：待时钟追上或按文件年龄回收。
           const entries = Object.values(parsed).filter(validEntry)
           if (entries.every((v) => v.at <= now)) {
@@ -68,10 +83,15 @@ function readIndexSnapshot(directory, now = Date.now()) {
   }
   // 必须最后读主文件：先读主文件再枚举会撞上「压实 rename→删 sidecar」，漏掉两边。
   // 先枚举/读 sidecar，再读主文件，被删条目必已存在于随后读到的主文件中。
-  try { mergeIndex(idx, JSON.parse(readFileSync(indexPath(directory), "utf8")), Math.max(now, Date.now())) } catch { /* 无索引/损坏 */ }
-  return { idx, compact, expired }
+  try {
+    const parsed = JSON.parse(readFileSync(indexPath(directory), "utf8"))
+    const mainNow = Math.max(now, Date.now())
+    mergeInto(idx, parsed, mainNow, liveEntry)
+    mergeInto(all, parsed, mainNow, retainedEntry)
+  } catch { /* 无索引/损坏 */ }
+  return { idx, all, compact, expired }
 }
-function readIndex(directory) { return readIndexSnapshot(directory).idx }
+function readIndex(directory, memory = null) { return readIndexSnapshot(directory, Date.now(), memory).idx }
 export const readIndexMerged = readIndex
 function cleanupIndex(paths) {
   for (const path of [...new Set(paths)].slice(0, INDEX_CLEANUP_LIMIT)) {
@@ -87,11 +107,16 @@ function atomicIndexWrite(directory, path, value) {
     try { unlinkSync(tmp) } catch { /* rename 已移走或写入失败 */ }
   }
 }
-async function writeIndexEntry(directory, digest, auth, at) {
-  if (!directory) return false
-  let lock = null
+async function writeIndexEntry(directory, digest, auth, at, memory = null) {
   // stamp 取接收轮换结果时刻，不让抢锁等待把较旧票伪装成较新票。
   const entry = { [digest]: { access: auth.access, refresh: auth.refresh, expires: auth.expires ?? 0, at } }
+  // 省略 directory：实例内存收养索引，与 createSessionStore 同哲学，零宿主写入（R4-4）。
+  if (memory) {
+    mergeInto(memory, entry, Date.now(), retainedEntry)
+    return true
+  }
+  if (!directory) return false
+  let lock = null
   try {
     const dir = workDir(directory)
     mkdirSync(dir, { recursive: true })
@@ -104,11 +129,29 @@ async function writeIndexEntry(directory, digest, auth, at) {
     if (lock) {
       const now = Date.now()
       const snapshot = readIndexSnapshot(directory, now)
-      mergeIndex(snapshot.idx, entry, now)
-      atomicIndexWrite(directory, indexPath(directory), snapshot.idx)
-      // 仅在主文件原子提交成功后，删本次快照已纳入的不可变 sidecar。
-      // 快照之后并发发布的新名字不在此集合内，留待下一次压实，绝不扫目录全删。
-      cleanupIndex([...snapshot.expired, ...snapshot.compact])
+      // 重写用保留集（含未来条目），压实不得抹掉快钟写端条目（R4-3）。
+      mergeInto(snapshot.all, entry, now, retainedEntry)
+      // 主文件原子提交：Windows 读端无 FILE_SHARE_DELETE 会瞬时 EPERM，短重试优先主提交（R4-1）。
+      let committed = false
+      for (let attempt = 0; attempt < 3 && !committed; attempt++) {
+        try {
+          atomicIndexWrite(directory, indexPath(directory), snapshot.all)
+          committed = true
+        } catch {
+          if (attempt < 2) await new Promise((r) => setTimeout(r, 20))
+        }
+      }
+      if (committed) {
+        // 仅在主文件原子提交成功后，删本次快照已纳入的不可变 sidecar。
+        // 快照之后并发发布的新名字不在此集合内，留待下一次压实，绝不扫目录全删。
+        cleanupIndex([...snapshot.expired, ...snapshot.compact])
+      } else {
+        // 主提交持续失败：降级发布单条 sidecar，绝不丢失已轮换的收养条目（R4-1）。
+        // 只回收过期垃圾；compact 集合不删——锁外读端依赖「被删条目必已在主文件」的顺序。
+        const sidecar = join(dir, `${PENDING_PREFIX}${process.pid}-${randomUUID()}`)
+        atomicIndexWrite(directory, sidecar, entry)
+        cleanupIndex(snapshot.expired)
+      }
     } else {
       // 锁预算耗尽仅发布独立单条文件，完全不碰主索引；UUID 防跨进程/同毫秒撞名。
       const sidecar = join(dir, `${PENDING_PREFIX}${process.pid}-${randomUUID()}`)
@@ -117,11 +160,11 @@ async function writeIndexEntry(directory, digest, auth, at) {
       cleanupIndex(readIndexSnapshot(directory).expired)
     }
     return true
-  } catch { return false /* 写失败不阻塞续期；lastGood/锁内重读仍兜底 */ }
+  } catch { return false /* 写失败不阻塞续期；lastGood/锁内重读仍兜底，调用方据此 surfaced degraded */ }
   finally { if (lock) releaseLock(lock) }
 }
-function indexAuth(directory, digest) {
-  const e = readIndex(directory)[digest]
+function indexAuth(directory, digest, memory = null) {
+  const e = readIndex(directory, memory)[digest]
   return e && typeof e === "object" && e.access ? e : null
 }
 
@@ -188,7 +231,7 @@ function remember(digest, auth, degraded = false) {
 function bindingOf(auth) {
   const text = (v) => typeof v === "string" || typeof v === "number" ? String(v).trim() : ""
   const key = text(auth?.key).replace(/^Bearer\s+/i, "").trim()
-  const uid = text(auth?.uid) || text(auth?.metadata?.uid)   // 空串视为缺失，回退 metadata.uid
+  const uid = normalizedUid(auth)   // 与 session-store 共用同一口径：trim + 空回退 metadata.uid（R4-2）
   const account = text(auth?.accountId)
   const email = text(auth?.metadata?.email).toLowerCase()
   return JSON.stringify([key, uid, account, email])
@@ -196,10 +239,10 @@ function bindingOf(auth) {
 
 // 收养链跟随：index/lastGood 可能只记录某一跳的中间快照（R0→R1 后链又走到 R2）。
 // 必须沿 refresh 追到链尖并按 at 取新，否则旧票仍被消费（P1）；内存与磁盘谁新取谁。
-function chainTip(dir, digest, binding, directory) {
+function chainTip(dir, digest, binding, directory, memory = null) {
   const pick = (d) => {
     const mem = shared.lastGood.get(d)
-    const disk = indexAuth(dir, d)
+    const disk = indexAuth(dir, d, memory)
     if (mem && disk) return (disk.at ?? 0) > (mem.at ?? 0) ? { auth: disk, at: disk.at } : mem
     return mem ?? (disk ? { auth: disk, at: disk.at } : null)
   }
@@ -228,6 +271,12 @@ export function createSessionManager({
   lockWaitMs = LOCK_WAIT_MS,
   waitMs = WAIT_MS,
 } = {}) {
+  // 省略 directory＝实例内存模式（与 createSessionStore 同哲学）：锁/索引读/索引写都走 memIndex，
+  // 绝不落在宿主默认 workdir，读写对称（R4-4）。显式 directory 仍走磁盘 + 跨进程锁。
+  // Omitted directory = instance-memory mode: locks/index reads/writes all use memIndex, never the
+  // host default workdir (symmetric, R4-4). An explicit directory still uses disk + cross-process locks.
+  const memoryMode = !(typeof directory === "string" && directory.trim())
+  const memIndex = memoryMode ? Object.create(null) : null
   async function ensure(auth, { signal, scope = "default" } = {}) {
     throwIfAborted(signal)
     if (freshEnough(auth)) return auth
@@ -275,11 +324,16 @@ export function createSessionManager({
     for (let rekeys = 0; ; rekeys++) {
       if (rekeys > 8) throw Object.assign(new Error("refresh re-key chain too long"), { code: "refresh_lock_timeout" })
       let lock
-      for (;;) {
-        lock = acquireLock(dir, `refresh-${effectiveDigest}`)
-        if (lock.ok) break
-        if (Date.now() >= deadline) throw Object.assign(new Error("refresh lock wait timed out"), { code: "refresh_lock_timeout" })
-        await sleep(Math.min(waitMs, Math.max(1, deadline - Date.now())))
+      if (memoryMode) {
+        // 实例内存无跨进程竞争；全局 flights 已对同摘要单飞，无需磁盘锁（R4-4）。
+        lock = { ok: true }
+      } else {
+        for (;;) {
+          lock = acquireLock(dir, `refresh-${effectiveDigest}`)
+          if (lock.ok) break
+          if (Date.now() >= deadline) throw Object.assign(new Error("refresh lock wait timed out"), { code: "refresh_lock_timeout" })
+          await sleep(Math.min(waitMs, Math.max(1, deadline - Date.now())))
+        }
       }
       try {
         // 锁内重读，若其他进程已轮转并保存新 token，直接复用，绝不再次花旧 refresh。
@@ -294,7 +348,7 @@ export function createSessionManager({
         if (!currentRefresh) return current
         // 沿收养链追到链尖：命中新鲜票即收养；链尖领先槽位记录则以链尖为基，
         // 锁内旧槽快照不得回退（F2/P1）。
-        const tip = chainTip(dir, effectiveDigest, bindingOf(current), dir)
+        const tip = chainTip(dir, effectiveDigest, bindingOf(current), dir, memIndex)
         const adoptable = tip?.auth
         if (adoptable && freshEnough(adoptable)) return mergeRefreshedAuth(current, adoptable)
         const tipRefresh = String(adoptable?.refresh ?? "").trim()
@@ -328,9 +382,11 @@ export function createSessionManager({
         let saved = false
         try { saved = (await persist(scope, merged)) === true } catch { saved = false }
         // 索引落盘必须在外锁释放前完成（await），否则留旧票重消费窗口。
-        await writeIndexEntry(dir, effectiveDigest, merged, rotatedAt)
-        await writeIndexEntry(dir, nextDigest, merged, rotatedAt)
-        if (!saved) {
+        const wroteEffective = await writeIndexEntry(dir, effectiveDigest, merged, rotatedAt, memIndex)
+        const wroteNext = await writeIndexEntry(dir, nextDigest, merged, rotatedAt, memIndex)
+        // 索引写失败（含降级 sidecar 也失败）必须 surfaced degraded，与 persist 失败同口径（R4-1）。
+        const indexOk = wroteEffective !== false && wroteNext !== false
+        if (!saved || !indexOk) {
           // 记住已轮换凭据，下一次调用旧记录时复用它，不再消费旧 refresh。
           remember(effectiveDigest, merged, true)
           remember(nextDigest, merged, true)

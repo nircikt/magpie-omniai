@@ -21,6 +21,13 @@
 // - 多个不同账号都通过验证且没有 expectedUid/expectedEmail/expectedKey 指明 → ambiguous_accounts，
 //   绝不按「最近 profile」任选。
 // - 没有候选 / 全部失效 → 返回 { ok:false }，由调用方决定是否提示用户登录，绝不抛未捕获错误。
+// - B1：过期/临期 access 但带可用 refresh_token 的候选是「可续期会话」，绝不整枚跳过：
+//   仍走 GET 验证；服务端判死（过期票的预期结果）时用同 profile 的 auth_user 做本地归属
+//   证据收留，导入 access+refresh+expires 交宿主续期（renewable:true）。无 refresh 的过期
+//   候选仍直接拒绝；403/5xx 仍 inconclusive，绝不凭本地证据收留。本模块绝不消耗 refresh。
+//   B1: an expired access WITH a usable refresh ticket is a renewable session, never
+//   skipped wholesale. Server-dead (the expected verdict for an expired ticket) falls
+//   back to local auth_user ownership evidence; the host renews via the imported ticket.
 import { existsSync, readdirSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { homedir } from "node:os"
@@ -317,6 +324,18 @@ function candidateExpiresMs(candidate) {
   return stored !== null && stored > 0 ? stored : null
 }
 
+// B1 本地归属证据：同 profile、同 origin 的 auth_user。id 的可信门槛与服务器数据完全一致
+// （正安全整数）；拿不到可信身份绝不收留（宁可不导入，也不拿身份不明的会话）。
+// Local ownership evidence for a renewable (server-dead) candidate: the auth_user
+// stored beside the token. The id must pass the same trust gate as server data.
+function localIdentity(candidate) {
+  const user = candidate.user
+  if (!user || typeof user !== "object" || Array.isArray(user)) return null
+  const id = numOrNull(user.id)
+  if (id === null || !Number.isSafeInteger(id) || id <= 0) return null
+  return { id, email: typeof user.email === "string" ? user.email : "" }
+}
+
 function accountSummaries(entries) {
   return entries.map((v) => ({
     uid: v.data.id,
@@ -329,8 +348,10 @@ function accountSummaries(entries) {
 //   - expectedUid/expectedEmail 不匹配的候选绝不采纳（宁可不导入，也不拿别的账号）。
 //   - expectedKey 会经 GET /api/v1/keys 验证确属该账号后才合并进结果；匹配失败绝不采纳。
 //   - 多个不同账号通过验证且没有明确选择 → { ok:false, reason:"ambiguous_accounts", accounts:[掩码摘要] }。
-// 返回 { ok:true, access, expires?, email?, uid, balance?, refresh?, key?, keyRecord?, source:"browser" }
+// 返回 { ok:true, access, expires?, email?, uid, balance?, refresh?, key?, keyRecord?, renewable?, source:"browser" }
 //   或 { ok:false, reason, tried, accounts? }
+//   renewable:true 表示 access 已被服务端判死、凭本地 auth_user 归属证据收留的可续期会话：
+//   必带 refresh 与（已知的）expires，不带 key/keyRecord/balance，交宿主续期后使用。
 export async function importSiteSession({
   fetchImpl, dirs, signal, origin = ORIGIN,
   expectedUid, expectedEmail, expectedKey, timeoutMs = VERIFY_TIMEOUT_MS,
@@ -354,10 +375,34 @@ export async function importSiteSession({
   for (const candidate of candidates) {
     throwIfAborted(signal)
     const expires = candidateExpiresMs(candidate)
-    if (expires !== null && expires - Date.now() < 60_000) continue   // 已过期/即将过期的不值得试
+    const refresh = usableRefresh(candidate.refresh)
+    const expired = expires !== null && expires - Date.now() < 60_000
+    // B1：无 refresh 的过期/临期候选仍不值得试（死票规则不变）；带可用 refresh 的过期候选
+    // 是可由宿主续期的会话，必须进入验证流程，绝不整枚跳过（聊天用静态 Key，导入无副作用）。
+    // No refresh + expired access: still rejected outright. Expired access WITH a usable
+    // refresh ticket: a renewable session the host can renew, so it must be surfaced.
+    if (expired && !refresh) continue
     tried += 1
     const verdict = await verifyCandidate(fetchImpl, candidate.token, { signal, timeoutMs })
-    if (verdict.state === "dead") continue
+    if (verdict.state === "dead") {
+      // 服务端判死（过期票的预期结果）。仅当「本地已过期 + refresh 可用」时，用同 profile
+      // 的 auth_user 做本地归属证据收留可续期会话；绝不在此调 /auth/refresh 消耗 refresh。
+      // 403/5xx 等 inconclusive 不走此路径：站点未表态时绝不凭本地证据收留。
+      if (expired && refresh) {
+        const local = localIdentity(candidate)
+        if (local) {
+          const uid = String(local.id)
+          const email = String(local.email ?? "").trim().toLowerCase()
+          if (wantUid !== null && uid !== wantUid) continue
+          if (wantEmail !== null && email !== wantEmail) continue
+          // expectedKey 无法用死票 GET /keys 验证：必须有 uid/email 期望锚定 Key 归属才收留，
+          // 否则宁可不导入（Key 归属未经验证绝不采纳）。
+          if (wantKey && wantUid === null && wantEmail === null) continue
+          verified.push({ candidate, data: local, expires, localOnly: true })
+        }
+      }
+      continue
+    }
     if (verdict.state === "inconclusive") { inconclusive += 1; continue }
     const uid = String(verdict.data.id)
     const email = String(verdict.data.email ?? "").trim().toLowerCase()
@@ -375,11 +420,14 @@ export async function importSiteSession({
     }
   }
 
-  // 按 uid 去重：同账号多 profile 只算一个账户
+  // 按 uid 去重：同账号多 profile 只算一个账户。服务器验证过的证据强于本地 auth_user：
+  // 同账号同时有两种证据时保留前者（本地收留只是可续期兜底，不冒充已验证会话）。
+  // Dedupe by uid; server-verified evidence outranks local-only renewable evidence.
   const byUid = new Map()
   for (const v of verified) {
     const uid = String(v.data.id)
-    if (!byUid.has(uid)) byUid.set(uid, v)
+    const prev = byUid.get(uid)
+    if (!prev || (prev.localOnly && !v.localOnly)) byUid.set(uid, v)
   }
 
   let chosen = null
@@ -408,7 +456,11 @@ export async function importSiteSession({
     return { ok: false, reason: "ambiguous_accounts", tried, accounts: accountSummaries([...byUid.values()]) }
   }
 
-  if (wantKey && !keyChecked) {
+  // localOnly（可续期兜底）的 access 已被服务端判死，GET /keys 必然 401：跳过 Key 验证，
+  // 也不把 Key 冒充成已验证（调用方沿用自有 Key）。归属由循环里的 uid/email 期望锚定。
+  // A local-only renewable candidate has a server-dead access: GET /keys can only 401.
+  // Skip key verification and never claim the key as verified; the caller keeps its own.
+  if (wantKey && !keyChecked && !chosen.localOnly) {
     throwIfAborted(signal)
     const check = await verifyKeyOwnership(fetchImpl, chosen.candidate.token, wantKey, { signal, timeoutMs })
     if (check.state !== "ok") {
@@ -425,7 +477,9 @@ export async function importSiteSession({
 
   const data = chosen.data
   const email = typeof data.email === "string" ? data.email.trim() : ""
-  const balance = numOrNull(data.balance)
+  // 本地收留的可续期会话不带余额：auth_user 里的 balance 是陈旧快照，绝不冒充当前读数。
+  // A local-only renewable session carries no balance: the stored one is a stale snapshot.
+  const balance = chosen.localOnly ? null : numOrNull(data.balance)
   const refresh = usableRefresh(chosen.candidate.refresh)
   return {
     ok: true,
@@ -434,9 +488,13 @@ export async function importSiteSession({
     ...(email ? { email } : {}),
     uid: data.id,
     ...(balance !== null ? { balance } : {}),
-    // refresh 只在 access 已通过严格信封验证后随结果输出；绝不主动刷新/消耗
+    // refresh 随已验证会话或可续期兜底会话输出；本模块绝不主动刷新/消耗它。
+    // The refresh ticket rides along for the host to renew; never spent here.
     ...(refresh ? { refresh } : {}),
-    ...(wantKey ? { key: wantKey, keyRecord } : {}),
+    // renewable:true —— access 已死、凭本地归属证据收留的可续期会话；Key 未经本轮 GET
+    // 验证，不合并 key/keyRecord，宿主按 expires+refresh 续期后即可正常使用。
+    ...(chosen.localOnly ? { renewable: true } : {}),
+    ...(wantKey && !chosen.localOnly ? { key: wantKey, keyRecord } : {}),
     source: "browser",
   }
 }

@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.3.4 — 2026-12-13
+
+第四轮全面自检（四路修复代理 + 主代理 pristine 复现 + 独立复审两轮 + 边界复核），约 47 个确证缺陷。冻结树 Node v22.24.0 / v24.21.0 各 **522/522** 测试通过（0 fail / 0 cancelled / 0 skipped，39 个测试文件），check 门禁 **422/422**；首轮新增回归与独立探针已保留修前失败证据；第二轮10项独立逐项旧树验证为6红/1绿/3不适用（BOM旧树已绿，新reader API旧树不存在），R4-4d/e/f 信号传递与���节帽另做隔离回退红绿对照。详细证据见 `docs/audit-v0.3.4.md`。
+
+### 签到调度（P1 为主）
+- **D 派发后取消**：已派发后 abort 不再伪装 `skipped:"aborted"` 零落盘；写 `lastOutcome:"ambiguous"` + 退避 + append-only `ambiguous` 账本行，返回 `ambiguous/inProgress/dispatched`，下一 tick `not_due` 不再双 POST。
+- **B 状态损坏**：锁内 state 损坏时按账本恢复（今日已领→重建 done；无证据→fail-closed `state_corrupt` + 退避），绝不盲目重领。
+- **C 日界权威**：权威闸门按 `localDay`（+08:00），站点月键只作展示；过期月键不再诱发第二 tick 重领；`isDue/entryOf/not_due` 同口径。
+- **E 时区归一**：无偏移 datetime 统一按 +08:00 解析，UTC/纽约/新加坡三时区 `nextAttemptAt` 一致。
+- **F 身份镜像**：新增 email 镜像与 `cred-email` 锁（account→cred→email 顺序防死锁），uid+key 与 email-only 身份不再各领一次。
+- **A/L1 锁竞争**：`skipped:"locked"` 必带契约 `outcome`（账本已领→done 带 credit/streak；否则 failed+inProgress），不再产出宿主改写为 failed 的无 outcome 形状。
+- **L2 循环泄漏**：`onBeforeStart`/`autoCheckin:false` 同时停本 scope 与该目录全部前任循环（新增 `stopAutoCheckinForDirectory`）。
+- **L3 歧义短路**：宿主 getter 抛 `account_ambiguous`（同步/异步）时零磁盘兜底零 POST，返回明确 failed 文案。
+- **L4 文案透传**：failed/inactive/unknown/ineligible 分支透传站点 message（含「维护」），不再吞成空文案。
+- hook 出口统一 `normalizeCheckinResult`：非法/缺失 outcome 归一为契约 `failed` + 真实文案，`inProgress/dispatched` 正确升格 ambiguous。
+
+### 会话续期与存储
+- **R4-1（HIGH）主索引 rename EPERM 永久丢条目**：锁定分支主文件短重试 3 次仍败→降级发布单条 UUID sidecar；只回收 expired 不删 compact；`runRefresh` 捕获写回返回值，任一失败标 degraded。40 轮×4 写×40 轮换 NO LOSS；跨进程 74 次真实 EPERM 零丢失。
+- **R4-2 uid 归一化分裂**：`normalizedUid` 单一来源（trim+空回退），store 与 manager 共用，收养不再 A0/A1 分裂。
+- **R4-3 压实抹未来条目**：拆 retainedEntry（含未来）/liveEntry（at<=now），主索引重写保留未来条目，时钟追上后可收养。
+- **R4-4 省略 directory 读写不对称**：memoryMode 全内存（锁/索引读/写），绝不创建或读宿主 workdir。
+- **F5 jwtUsable**：宿主 expires 缺失/0/非正→回退 JWT payload exp（60s 提前量）；显式正数双向权威；不透明 token 无 exp 证据仍可用。`jwtExpiresMs/jwtUsable` 共用数值守卫（exp:true→null）。
+- **L6 陈旧票读取**：usage 读会话与 ensureSession 共用 `slotOf` 别名解析，不再按旧 scope 读到过期票。
+- **usage 写回语义**：无宿主 client 时自持 sidecar 已落盘即成功，不再误标 `site_session_degraded`。
+- **B1 浏览器导入**：过期 access+可用 refresh 仍 GET 验证；服务端判死时凭同 profile 本地归属证据收留（renewable，不带 key/keyRecord/balance）；expectedUid/Email 必须匹配；绝不消耗 refresh。
+
+### 兑换与工具
+- **R4-T5 claim 形状分裂 + 复审-1 邮箱镜像**：claim 按 accountKeyOf+lockKeyOf+emailKeyOf 三重镜像落盘（去重滤 null），uid 有/无、email-only、别名形状共享同一 claim，同卡端到端恰一次 POST（与 scheduler F 修同步）。
+- **R4-T3/T4 key_update**：8 种畸形参数手工校验拦截（不再 PUT `/keys/%5Bobject%20Object%5D`）；`needConfirm` 真正生效，`confirm:true` 合法。
+- **readEnvelope**：`data:null` 保持 null→degraded，不再伪装空成功（`Object.hasOwn` 判定）。
+- **redeem 错误语义**：上游语义码保留、纯数字码归一 `redeem_failed`；message 经 scrubKnown 脱敏（卡密/JWT/token 不外显）。
+- **history 超时**：timeout→504 `history_timeout`（非 502）；401 保 `session_expired`。
+- **SECRET_FIELD（复审-8）**：精确名单补裸 key/secret_key/token_value/access_key/refreshToken 等凭据变体（计数 tokens/tokens_used/token_balance 仍保留）；key_list 改 `siteGet(raw=true)` 取未脱敏列表算 hasKey 再 compact(rows)，hasKey 不被全局脱敏误剥、明文 key 不外显。
+
+### 转发与错误体
+- **R4-01 SSE carry 护栏 error-first**：2MiB 未终止事件先判错误帧（401 终止+cancel 上游），合法长正文完整透传不截断。
+- **R4-02/06 状态升格**：403+认证文案不再升格 401（kept）；三位数字业务码（400–599）在认证分支前升格同名状态（429 带 Retry-After）。
+- **R4-03 二进制重建**：image/audio/octet-stream 重建剥 content-encoding/length/transfer-encoding。
+- **R4-04 null-body**：204/205/304 返回 `new Response(null,meta)`，不再 TypeError。
+- **R4-05 请求体解码**：fatal-UTF8 解码非法序列回落原始 Buffer，二进制 body 原样上行。
+- **R4-07 空 message 错误对象**：errorEnvelopeOf 不再豁免空 message，401 信封照常归一。
+- **R4-08 连接失败脱敏**：503 文案套 redact()，Key 不再明文入错误。
+- **R4-09 signal 残留**：new Request 前剥离 init.signal 单独提取，25 完成请求后共享 signal 零残留；预 abort/流中 abort/活体 signal 全保留。
+- **E2 额度读体护栏**：裸 res.text()→readErrorBody（5s 空闲+64KB 帽）+ caller signal/30s 总时限竞速；2xx 截断→502、总超时→504（kept）、取消原样上抛、403 不读体。
+- **Node22 看门狗**：readErrorBody 空闲计时与 usage 总时限不再 unref——Node22 上挂起 read() 不持事件循环引用，unref 会让护栏永不触发（双运行时矩阵 9 例取消实证）；finally 必清不拖退出。
+
+### 独立复审第二轮与边界复核
+- **复审-2 BOM 死分支**：TextDecoder 默认剥 BOM，`charCodeAt(0)===0xFEFF` 永假；改查 buf 前三字节 EF BB BF，命中按原始 Buffer 保真上行。
+- **复审-3/4 超帽 SSE 漏检**：改用截断前逐字符记录的帧级字段探测器，按顶层 type/code、response.status 与 event 名裁决；跨 chunk 终止符、LF/CRLF/CR-only 和 EOF 统一收尾。成功帧嵌套 failed 状态与纯文本引用错误 JSON 保真透传；扫描后再次夹紧 carry，单个超大 chunk 也维持留存上界。超帽帧一旦记录到明确错误字段即经 `pending()` 立即裁决并 cancel 仍活跃的上游（不等 EOF/块界，否则流 close 后 cancel 失效）；块界与 EOF 裁决保留兜底。
+- **复审-5 readBoundedText 护栏**：加 caller signal + 空闲 5s + 总 30s 三重竞速，任一胜出 cancel 持有的 reader；apiCall、工具 consume 与签到完整传递 signal。超限不等待 cancel Promise；自定义响应同样按 UTF-8 字节计算上限。
+- **复审-6 relay 看门狗去 unref**：peek/watchdog/TTFB/bodyTimer 四处按 Node22 教训清扫，finally 必清。
+- **复审-7 损坏 state 全账号重建**：新增 `rebuildStateFromLedger` 从账本还原全部今日已领账号；corrupt 分支先原子隔离损坏文件，persist 锁内重读 fresh 再 merge 底表，绝不抹掉他账号并发新写 → 他账号下一轮不重复 POST。
+- **复审-6 关联身份空串回退**：`accountKeyOf`/`emailKeyOf` 用 `firstNonEmpty`，`metadata.uid=''`/`metadata.email=''` 回退顶层 uid/accountId，与 normalizedUid 同口径。
+
 ## 0.3.3 — 2026-12-13
 
 第三轮全面自检（四路独立审计 + 主代理复现 + 独立复审），覆盖用量取消、续期索引竞争、兑换防重、签到跨通道与响应体生命周期。Node22 / Node24 各 412/412 测试通过（较基线新增87例、9个新增测试文件），契约与编码检查各370项通过；详见 `docs/audit-v0.3.3.md`。

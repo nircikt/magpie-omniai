@@ -194,8 +194,13 @@ test("history: bounded pagination, defaults, redaction and malformed arguments",
   assert.deepEqual(out.history, [{ id: 1, status: "used", amount: 3 }, { id: 2 }])
   assert.ok(!JSON.stringify(out).includes("hidden-card"))
   assert.equal((await t.omniai_redeem_history.execute({ page: 10000, page_size: 1 })).count, 1)
+  // null/空串回落默认（第四轮 R4-T9）：Number(null)=0 陷阱不得把缺省参数判成非法。
+  const defaulted = await t.omniai_redeem_history.execute({ page: null, page_size: "" })
+  assert.equal(defaulted.ok, true)
+  assert.equal(defaulted.page, 1)
+  assert.equal(defaulted.page_size, 20)
   const before = calls.length
-  for (const args of [null, [], { page: "1" }, { page: 0 }, { page: 10001 }, { page: 1.2 }, { page: NaN }, { page_size: 0 }, { page_size: 101 }, { page_size: null }, { page_size: "20" }, { extra: 1 }, { account: {} }]) {
+  for (const args of [null, [], { page: "1" }, { page: 0 }, { page: 10001 }, { page: 1.2 }, { page: NaN }, { page_size: 0 }, { page_size: 101 }, { page_size: "20" }, { extra: 1 }, { account: {} }]) {
     await assert.rejects(t.omniai_redeem_history.execute(args), { code: "invalid_args" })
   }
   assert.equal(calls.length, before)

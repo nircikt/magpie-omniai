@@ -13,12 +13,19 @@ const isObject = (value) => !!value && typeof value === "object" && !Array.isArr
 const text = (value) => typeof value === "string" || typeof value === "number" ? String(value).trim() : ""
 const digest = (value) => createHash("sha256").update(value).digest("hex")
 
+// 唯一 uid 归一化口径（trim；空/空白回退 metadata.uid），store 与 manager 共用，杜绝 ??/|| 分裂。
+// Single shared uid accessor (trim; fall back to metadata.uid when empty/whitespace). Store and
+// manager both use it so the same account never drifts into two bindings (R4-2).
+export function normalizedUid(auth) {
+  return text(auth?.uid) || text(auth?.metadata?.uid)
+}
+
 function bindingOf(auth) {
   if (!isObject(auth)) return null
   // Bind the original static Key AND account identity. Access/refresh rotate and are
   // deliberately excluded. A Key change on the same uid must invalidate adoption.
   const key = text(auth.key).replace(/^Bearer\s+/i, "").trim()
-  const uid = text(auth.uid ?? auth.metadata?.uid)
+  const uid = normalizedUid(auth)
   const account = text(auth.accountId)
   const email = text(auth.metadata?.email).toLowerCase()
   if (!key && !uid && !account && !email) return null

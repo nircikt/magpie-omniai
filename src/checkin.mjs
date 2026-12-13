@@ -8,7 +8,7 @@
 // 铁律：纯 Key 无 access/refresh → ineligible；401 → failed 且绝不 expired；
 //       取消/超时不能被 soft 吞成 done；失败不能说「没有可领项」。
 import { SITE } from "./provider.mjs"
-import { numOrNull } from "./omniai-api.mjs"
+import { numOrNull, readBoundedText } from "./omniai-api.mjs"
 import { redact } from "./errors.mjs"
 
 const STATUS_URL = `${SITE}/api/checkin/status`
@@ -90,9 +90,20 @@ function headers(jwt) {
   return { accept: "application/json", "user-agent": UA, authorization: `Bearer ${jwt}` }
 }
 
-async function readJson(res) {
-  const text = await res.text().catch(() => "")
+async function readJson(res, signal) {
+  // 有界读体（复审 R4-5）：不再裸 res.text()，空闲/总时限/体积帽护栏，挂死 body 会收尾。
+  let text = ""
+  try { text = await readBoundedText(res, undefined, { signal }) } catch (error) {
+    if (signal?.aborted || error?.name === "AbortError") throw error
+    text = ""
+  }
   try { return { payload: JSON.parse(text), text } } catch { return { payload: null, text } }
+}
+
+// data:null 不得回退成信封 payload 冒充数据（复审 R4-5，与 tools.readEnvelope 同口径）：
+// 有 data 键就用 data（null→{} 空数据，走 failed/inactive 而非伪成功）；无 data 键才用裸 payload。
+function dataOf(payload) {
+  return (payload && typeof payload === "object" && Object.hasOwn(payload, "data")) ? payload.data : payload
 }
 
 function envelope(payload, status) {
@@ -180,7 +191,7 @@ async function request(fetchImpl, url, { method, jwt, signal }) {
     if (signal?.aborted || error?.name === "AbortError") throw error
     throw new Error(redact(`签到请求失败：${error?.message ?? error}`))
   }
-  const { payload, text } = await readJson(res)
+  const { payload, text } = await readJson(res, signal)
   return { res, payload, text }
 }
 
@@ -212,7 +223,7 @@ export async function checkinStatus(fetchImpl, jwt, { signal, month } = {}) {
       if (/DISABLED|NOT_ENABLED|INACTIVE|CLOSED/.test(env.code)) return { outcome: "inactive", message: env.message || "站点未开启签到" }
       return failed(env.message || `签到状态查询失败（code ${env.code}）`, res.status)
     }
-    const data = payload?.data ?? payload ?? {}
+    const data = dataOf(payload) ?? {}
     if (data.enabled === false) {
       return { outcome: "inactive", message: "站点当前未开启签到" }
     }
@@ -293,7 +304,7 @@ export async function claimCheckin(fetchImpl, jwt, { signal } = {}) {
       }
       return failed(env.message || `签到领取失败（code ${env.code}）`, res.status)
     }
-    const data = payload?.data ?? payload ?? {}
+    const data = dataOf(payload) ?? {}
     // code:0 但 message 表示功能关闭/暂停：不算领取成功，inactive 可稍后重试
     if (data.enabled === false || /disabled|not enabled|paused|未开启|关闭|暂停/i.test(env.message)) {
       return { outcome: "inactive", message: env.message || "站点未开启签到" }

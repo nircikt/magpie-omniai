@@ -358,7 +358,11 @@ test("tool execute：写操作带确认标记，Key 列表脱敏，redeem/update
   assert.deepEqual(calls[0], ["POST", "/api/v1/redeem", { code: "CARD-1" }])
 
   assert.equal(plugin.tool.omniai_key_update.needConfirm, true)
-  const updated = await plugin.tool.omniai_key_update.execute({ id: 7, name: "renamed" }, {})
+  // needConfirm 必须有真实闸门：未确认不得发出 PUT（第四轮 R4-T4 修复前此处无闸）。
+  const unconfirmed = await plugin.tool.omniai_key_update.execute({ id: 7, name: "renamed" }, {})
+  assert.deepEqual(unconfirmed, { ok: false, needConfirm: true, message: "请明确 confirm:true 后再修改 Key" })
+  assert.equal(calls.length, 1)
+  const updated = await plugin.tool.omniai_key_update.execute({ id: 7, name: "renamed", confirm: true }, {})
   assert.deepEqual(updated, { ok: true, result: { ok: true } })
   assert.deepEqual(calls[1], ["PUT", "/api/v1/keys/7", { name: "renamed" }])
 

@@ -19,6 +19,86 @@ const AUTH_CODES = new Set(["UNAUTHORIZED", "AUTH_UNAUTHORIZED", "INVALID_TOKEN"
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+// 上游 message/reason 可能是对象（{detail,hint}）：String(object) 得到 "[object Object]"，
+// 真实原因彻底丢失。对象取可读子字段或有界 JSON，绝不退化成无信息占位符（R4-T2）。
+export function messageText(value, max = 500) {
+  if (typeof value === "string") return value.trim().slice(0, max)
+  if (typeof value === "number" && Number.isFinite(value)) return String(value)
+  if (value && typeof value === "object") {
+    for (const key of ["message", "detail", "reason", "hint", "error_description"]) {
+      const nested = value[key]
+      if (typeof nested === "string" && nested.trim()) return nested.trim().slice(0, max)
+    }
+    try {
+      const encoded = JSON.stringify(value)
+      if (typeof encoded === "string" && encoded !== "{}" && encoded !== "[]") return encoded.slice(0, max)
+    } catch { /* 循环引用：落到空串由调用方兜底 */ }
+  }
+  return ""
+}
+
+// 有界读体（X1 + 复审 R4-4）：裸 res.text() 会把任意大小正文整块缓冲，且无 signal 时挂死 body 永挂。
+// 超过上限立即 cancel 并给明确错误码；默认 1 MiB 对站点 JSON 足够宽裕。
+// 另加 caller signal / 空闲 / 总时限三重护栏：外层 race 超时后底层 read 不再永挂，
+// 任一护栏胜出都 cancel 持有的 reader 收尾；取消原样上抛，空闲/总超时给真实 504。
+// 看门狗不 unref（Node22 挂起 read 不持事件循环引用，unref 会让护栏永不触发）。
+export const BODY_LIMIT = 1 << 20
+export async function readBoundedText(res, limit = BODY_LIMIT, { signal, idleMs = 5_000, totalMs = 30_000 } = {}) {
+  const abortError = () => (signal?.reason instanceof Error ? signal.reason : Object.assign(new Error("aborted"), { name: "AbortError" }))
+  // Buffer-backed custom responses obey the same byte unit; actual fetch always has a reader.
+  if (!res?.body || typeof res.body.getReader !== "function") {
+    const raw = typeof res.arrayBuffer === "function" ? Buffer.from(await res.arrayBuffer()) : Buffer.from(String(await res.text()))
+    if (signal?.aborted) throw abortError()
+    if (raw.byteLength > limit) throw new SiteError(502, "response_too_large", "站点响应超出体积上限")
+    return raw.toString("utf8")
+  }
+  const reader = res.body.getReader()
+  const chunks = []
+  let total = 0
+  let oversize = false
+  let onAbort = null
+  let totalTimer = null
+  let idleTimer = null
+  const stop = new Promise((_, reject) => {
+    if (signal) {
+      if (signal.aborted) reject(abortError())
+      else { onAbort = () => reject(abortError()); signal.addEventListener("abort", onAbort, { once: true }) }
+    }
+    if (totalMs > 0) totalTimer = setTimeout(() => reject(new SiteError(504, "response_body_timeout", "站点响应体读取超时")), totalMs)
+  })
+  stop.catch(() => {})
+  try {
+    for (;;) {
+      const idle = new Promise((_, reject) => {
+        if (idleMs > 0) idleTimer = setTimeout(() => reject(new SiteError(504, "response_body_idle", "站点响应体读取空闲超时")), idleMs)
+      })
+      idle.catch(() => {})
+      let done, value
+      try {
+        ({ done, value } = await Promise.race([reader.read(), stop, idle]))
+      } finally {
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
+      }
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > limit) { oversize = true; break }
+      chunks.push(Buffer.from(value))
+    }
+  } catch (error) {
+    try { reader.cancel()?.catch?.(() => {}) } catch { /* 已锁/已关 */ }
+    throw error
+  } finally {
+    if (onAbort && signal) signal.removeEventListener("abort", onAbort)
+    if (totalTimer) clearTimeout(totalTimer)
+    if (idleTimer) clearTimeout(idleTimer)
+    if (oversize) { try { reader.cancel()?.catch?.(() => {}) } catch { /* Cancellation must not delay the size-limit error. */ } }
+    try { reader.releaseLock() } catch { /* 已释放 */ }
+  }
+  if (oversize) throw new SiteError(502, "response_too_large", "站点响应超出体积上限")
+  return Buffer.concat(chunks).toString("utf8")
+}
+
 export class SiteError extends ApiError {
   constructor(status, code, message) {
     super(status, code, message)
@@ -61,12 +141,13 @@ async function apiCall(fetchImpl, path, { method = "GET", jwt = "", body, signal
     const res = await fetchImpl(`${API}${path}`, {
       method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: merged,
     })
-    const text = await res.text().catch(() => "")
+    const text = await readBoundedText(res, BODY_LIMIT, { signal: merged })
     let payload = null
     try { payload = JSON.parse(text) } catch { payload = null }
     if (!res.ok || !envelopeOk(payload)) {
       const code = String(payload?.code ?? res.status)
-      const message = redact(String(payload?.message ?? payload?.reason ?? text.slice(0, 300) ?? `HTTP ${res.status}`))
+      // message/reason 可能是对象：String(object) 会得到 "[object Object]"，真因全丢（R4-T2）。
+      const message = redact(messageText(payload?.message ?? payload?.reason) || text.slice(0, 300) || `HTTP ${res.status}`)
       if (res.status === 401 || isAuthCode(code)) throw new SiteError(401, "session_expired", message || "登录已失效")
       throw new SiteError(effectiveStatus(res, payload), code || "site_error", message || "站点请求失败")
     }

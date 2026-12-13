@@ -6,15 +6,71 @@
 //   quota_limited：  {mode:"quota_limited",status,isValid,quota:{limit,used,remaining},rate_limits:[{window,limit,used,remaining,reset_at}],expires_at,days_until_expiry}
 // 铁律：缺值不编造；limit<=0 不产 used 百分比；403 无分组静默空数组；其余错误抛 SiteError/ApiError 且文案脱敏。
 import { BASE } from "./provider.mjs"
-import { ApiError, redact } from "./errors.mjs"
+import { ApiError, redact, readErrorBody } from "./errors.mjs"
 import { numOrNull } from "./omniai-api.mjs"
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 const WINDOW_LABELS = { "5h": "5 小时", "1d": "日", "7d": "周" }
+// E2/X1 读体护栏：空闲 5s + 64KB 帽 + 总时限 30s。无 caller signal 的直接/_internal 调用
+// 也绝不裸 res.text() 永挂；旋钮仅供测试加速，0/非有限值回落默认（不禁用护栏）。
+// Body-read guard: 5s idle + 64KiB cap + 30s total, even without a caller signal.
+const USAGE_BODY_IDLE_MS = 5_000
+const USAGE_BODY_CAP = 64 * 1024
+const USAGE_BODY_TOTAL_MS = 30_000
 
-export function keyUsage(fetchImpl, key, { signal } = {}) {
+function abortReasonOf(signal) {
+  if (signal?.reason instanceof Error) return signal.reason
+  return Object.assign(new Error("aborted"), { name: "AbortError" })
+}
+
+// 有界读体：readErrorBody 负责空闲上限+体积帽+超时/超帽 cancel；caller signal 与总时限
+// 通过我们持有的 reader 竞速（代理 res.body，避免二次 getReader 锁死）。取消原样上抛，
+// 总时限给 504 真实错误；读体本身的失败仍交回调用方按 HTTP status 分类。
+// Bounded read via readErrorBody; the held reader lets caller abort / total deadline
+// cancel a hung body. Cancellation re-throws untouched; total timeout is a truthful 504.
+async function readUsageBody(res, signal, { timeoutMs, maxBytes, totalMs }) {
+  const opts = { timeoutMs, maxBytes }
+  const reader = res?.body?.getReader?.()
+  if (!reader) return readErrorBody(res, opts)
+  const raced = []
+  let onAbort = null
+  if (signal) {
+    const abortPromise = new Promise((_, reject) => {
+      onAbort = () => reject(abortReasonOf(signal))
+      if (signal.aborted) onAbort()
+      else signal.addEventListener("abort", onAbort, { once: true })
+    })
+    abortPromise.catch(() => {})   // race 输掉后避免 unhandled rejection
+    raced.push(abortPromise)
+  }
+  let totalTimer = null
+  if (totalMs > 0) {
+    const totalPromise = new Promise((_, reject) => {
+      totalTimer = setTimeout(() => reject(new ApiError(504, "upstream_timeout", "额度响应体读取超时", { signIn: "kept" })), totalMs)
+      // 总时限同样不 unref：挂死读体时必须真的能触发（Node22 循环先退出的教训）。
+    })
+    totalPromise.catch(() => {})
+    raced.push(totalPromise)
+  }
+  const work = readErrorBody({ body: { getReader: () => reader } }, opts)
+  try {
+    return await Promise.race([work, ...raced])
+  } catch (error) {
+    // 取消/总时限胜出：cancel 挂起的 reader，让后台 readErrorBody 尽快收尾（拒绝必须吞掉）。
+    try { reader.cancel()?.catch?.(() => {}) } catch { /* already closed */ }
+    throw error
+  } finally {
+    if (onAbort) signal.removeEventListener?.("abort", onAbort)
+    if (totalTimer) clearTimeout(totalTimer)
+  }
+}
+
+export function keyUsage(fetchImpl, key, { signal, bodyTimeoutMs, bodyMaxBytes, bodyTotalMs } = {}) {
   const token = String(key ?? "").trim()
   if (!token) return Promise.resolve([])
+  const idleMs = Number.isFinite(bodyTimeoutMs) && bodyTimeoutMs > 0 ? bodyTimeoutMs : USAGE_BODY_IDLE_MS
+  const capBytes = Number.isFinite(bodyMaxBytes) && bodyMaxBytes > 0 ? Math.floor(bodyMaxBytes) : USAGE_BODY_CAP
+  const totalMs = Number.isFinite(bodyTotalMs) && bodyTotalMs > 0 ? bodyTotalMs : USAGE_BODY_TOTAL_MS
   return (async () => {
     let res
     try {
@@ -31,7 +87,9 @@ export function keyUsage(fetchImpl, key, { signal } = {}) {
     // 403 表示 Key 的分组/订阅无额度读取权限：宿主不该把这当账号过期
     if (res.status === 403) return []
     let payload = null
-    const text = await res.text().catch(() => "")
+    const { text, truncated } = await readUsageBody(res, signal, { timeoutMs: idleMs, maxBytes: capBytes, totalMs })
+    // 取消原样上抛：即便流错误被读体护栏吞成截断，也按取消归因，不包装不脱敏。
+    if (signal?.aborted) throw abortReasonOf(signal)
     try { payload = JSON.parse(text) } catch { payload = null }
     if (!res.ok) {
       const code = String(payload?.code ?? payload?.error?.code ?? res.status)
@@ -40,6 +98,8 @@ export function keyUsage(fetchImpl, key, { signal } = {}) {
       if (res.status === 429) throw new ApiError(429, "rate_limited", msg || "额度查询被限流", { retryAfter: 60 })
       throw new ApiError(res.status, code || "site_error", msg || `额度查询失败（HTTP ${res.status}）`, { signIn: "kept" })
     }
+    // 2xx 但读体超时/超帽：不完整正文绝不冒充「无额度」静默空数组，给真实错误（kept）。
+    if (truncated) throw new ApiError(502, "upstream_error", "额度响应体读取不完整（超时或超出体积上限）", { signIn: "kept" })
     return keyUsageWindows(payload)
   })()
 }

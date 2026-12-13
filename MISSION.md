@@ -40,6 +40,7 @@
 - 旧 chat/completions 路线：站点 400 `chat_completions_disabled`，勿回退。
 
 ## NEXT
+2026-12-13 第四轮 v0.3.4 收口：四路修复与复审已集成；工具/签到取消与UTF-8字节帽新增d/e/f隔离红绿对照均成立。超大SSE改帧级增量字段探测器，release-review独占relay与sse-boundary测试；最新全量仅2项cancel时机回归（R4-01b/R4-3a），待pending裁决接线后重跑Node22/24并冻结。GitHub发布→pushed SHA装机→provider on→真实Responses/只读工具→verify-release；宿主PID1880不重启。最终证据更新工作区BUG#535。
 2026-12-13 09:42 冻结验收：三通道签到统一完成。Node24/Node22各412/412、0fail/0cancelled，check各370项，git diff --check通过。较基线新增87例（9个新增测试文件）；独立复审整改已集成，结果及边界见docs/audit-v0.3.3.md。下一步提交v0.3.3、CI/Release、固定真实SHA装机与live只读工具/聊天验证；发布后的SHA和装机证据记工作区KNOWN_ISSUES，不反复变动发布commit。
 
 2026-12-13 09:35 复审阶段更正：09:10的“全修/完成”仅为初轮中途结论，非最终验收。复审新增签到双别名账本与字段保留、hook取消后核心落账/缓存作废、索引sidecar原子降级与压实读窗口、relay有界增量探测/全生命周期取消/无signal错误体锁、readErrorBody超时EOF区分、usage同步getter回归。索引代理最新全量408/408（仍非冻结，工具签到并入共享核心在进行中）。relay明确限制256KiB/5s外信封原样HTTP200转发。待checkin-final完成工具接线后统一Node22/24矩阵、纠正最终计数、发布装机门禁；尚未commit/tag/push。

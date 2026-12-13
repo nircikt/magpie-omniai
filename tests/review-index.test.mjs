@@ -121,7 +121,10 @@ test("failed main rename retains adoption sidecars and cleans temporary writes",
     await rotate(dir)
     assert.equal(readIndexMerged(dir).D0?.access, "retain")
     assert.equal(readIndexMerged(dir).main?.access, "main")
-    assert.equal(pending(dir).length, 1)
+    // R4-1 兜底：主索引 rename 永久失败时，轮换收养键降级发布到 UUID sidecar
+    // （claim + retain 两条）以保收养；读取序完整、收养键仍在合并索引。
+    assert.equal(Object.values(readIndexMerged(dir)).some((e) => e?.access === "new-x"), true, "rotated adoption entry must survive in the merged index")
+    assert.equal(pending(dir).length, 3)
     assert.equal(fs.readdirSync(dir).some((n) => n.startsWith(`${FILE}.tmp-`)), false)
   })
 })

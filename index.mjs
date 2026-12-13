@@ -26,7 +26,7 @@ import {
 import { keyUsage } from "./src/usage-key.mjs"
 import { checkinStatus, claimCheckin, ineligibleResult, jwtStillValid } from "./src/checkin.mjs"
 import { importSiteSession } from "./src/browser-session.mjs"
-import { startAutoCheckin, stopAutoCheckin, createCheckinRunner } from "./src/scheduler.mjs"
+import { startAutoCheckin, stopAutoCheckin, stopAutoCheckinForDirectory, createCheckinRunner } from "./src/scheduler.mjs"
 import { refreshTokenOf, mergeRefreshedAuth } from "./src/session.mjs"
 import { createSessionManager } from "./src/session-manager.mjs"
 import { createSessionStore } from "./src/session-store.mjs"
@@ -65,6 +65,29 @@ function clampWindows(list, plan) {
   }
 }
 
+// 宿主 auth.checkin 契约只认 claimed|done|ineligible|inactive|captcha|failed；
+// 巡检核心的诊断形状（skipped:"locked"/"ambiguous"/"no_auth"…）没有 outcome，
+// 直接返回会被宿主一律改写成 failed 且丢掉原因。这里归一成契约 outcome 并保住真因（L1/L4/L5）。
+const CHECKIN_OUTCOMES = new Set(["claimed", "done", "ineligible", "inactive", "captcha", "failed"])
+const SKIP_MESSAGE = {
+  locked: "另一通道正在领取签到，结果尚未落账；请稍后查看签到状态，勿重复领取",
+  ambiguous: "检测到多个站点账号，请在插件设置里指定签到账号槽位后重试",
+  no_auth: "站点登录已过期，请重新登录或导入会话",
+  no_site_session: "站点会话不可用（缺少可续期凭据），请重新登录或导入会话",
+  no_session_manager: "会话管理未就绪，请稍后重试",
+  aborted: "签到请求已发出但被中断，结果未知；请稍后查看签到状态，勿重复领取",
+  error: "签到失败，请稍后重试",
+}
+function normalizeCheckinResult(out) {
+  if (out && typeof out === "object" && CHECKIN_OUTCOMES.has(out.outcome)) return out
+  const skipped = typeof out?.skipped === "string" ? out.skipped : ""
+  const message = (typeof out?.message === "string" && out.message.trim()) || SKIP_MESSAGE[skipped] || "签到未执行，请稍后查看签到状态"
+  const normalized = { ...(out && typeof out === "object" ? out : {}), outcome: "failed", message }
+  // 结果未知（锁被占 / 已派发后中断）必须显式标注，工具与宿主都不得当成「今天没领到」。
+  if (out?.inProgress === true || skipped === "locked" || (skipped === "aborted" && out?.dispatched === true)) normalized.ambiguous = true
+  return normalized
+}
+
 export const OmniAIPlugin = async (input, options) => {
   const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
   const client = input?.client
@@ -82,7 +105,9 @@ export const OmniAIPlugin = async (input, options) => {
   // 把续期结果写回宿主账号记录。实测宿主只认 {path:{id},body}（id 会被 keyFor 映射到当前槽位）；
   // 裸对象被静默丢弃。结果必须校验：宿主未知方法 stub 返回 {data:undefined}，不能当写成功。
   const persistRefresh = async (oldAuth, fresh, scope = accountScope() || PROVIDER) => {
-    if (!client?.auth?.set) return false
+    // 无宿主 client 是「没有宿主可写」，不是写失败：凭据链已由自持 sidecar/账本落盘，
+    // 再标 degraded 会把成功的续期误报成降级（第四轮 audit5-expiry test2 探针实证）。
+    if (!client?.auth?.set) return true
     let latest = oldAuth
     if (input?.directory) {
       latest = readStore(storePath(input.directory))[scope]
@@ -118,14 +143,19 @@ export const OmniAIPlugin = async (input, options) => {
     return isAuthRecord(disk) ? disk : null
   }
   const sessionStore = createSessionStore({ directory: options?.sessionDirectory || options?.checkinDirectory || input?.directory })
+  // 槽位解析必须与 ensureSession 完全同口径：sidecar 按「解析后的宿主槽位」落盘，
+  // 谁读它就得用同一个键。用根 scope（omniai）去读槽位（omniai#slot）写下的轮换票必然 miss，
+  // 于是额度永远拿旧票、常驻 degraded（第四轮 L6）。
+  const slotOf = (auth, scope = accountScope() || PROVIDER) => {
+    if (!input?.directory) return scope
+    const matches = recordsOf(readStore(storePath(input.directory))).filter(r => tokenOf(r.auth) === tokenOf(auth) && r.auth?.access === auth?.access && r.auth?.refresh === auth?.refresh)
+    if (matches.length === 1) return matches[0].key
+    return resolveScope({ dir: input.directory, account: scope }) || scope
+  }
   // Every consumer shares refresh coordination; rotated tickets are saved even when host writes are disabled.
   const ensureSession = async (auth, { signal, scope = accountScope() || PROVIDER, persist = true } = {}) => {
     // Resolve aliases to the exact host slot before any write. Tests without a host directory stay isolated.
-    if (input?.directory) {
-      const matches = recordsOf(readStore(storePath(input.directory))).filter(r => tokenOf(r.auth) === tokenOf(auth) && r.auth?.access === auth?.access && r.auth?.refresh === auth?.refresh)
-      if (matches.length === 1) scope = matches[0].key
-      else scope = resolveScope({ dir: input.directory, account: scope }) || scope
-    }
+    scope = slotOf(auth, scope)
     const current = sessionStore.read(scope, auth)
     const manager = createSessionManager({
       fetchImpl, directory: options?.sessionDirectory || options?.checkinDirectory || input?.directory,
@@ -393,7 +423,7 @@ export const OmniAIPlugin = async (input, options) => {
           }, USAGE_TIMEOUT_MS)
         })
         const work = (async () => {
-          let currentAuth = sessionStore.read(accountScope() || PROVIDER, auth)
+          let currentAuth = sessionStore.read(slotOf(auth), auth)
           let refreshPromise = null
           const ensureJwt = () => {
             if (jwtUsable(currentAuth)) return Promise.resolve(String(currentAuth.access ?? ""))
@@ -510,10 +540,30 @@ export const OmniAIPlugin = async (input, options) => {
         const signal = opts?.signal
         const cancelError = () => Object.assign(new Error("请求已取消"), { name: "AbortError", code: "cancelled" })
         if (signal?.aborted) throw cancelError()
-        // 宿主的 getAuth 可能是同步/异步、也可能缺省；两种形状都归一成 auth | null
-        const passed = await Promise.resolve(typeof getAuth === "function" ? getAuth() : null).catch(() => null)
+        // 宿主的 getAuth 可能是同步/异步、也可能缺省；两种形状都归一成 auth | null。
+        // 必须 Promise.resolve().then(...)：Promise.resolve(getAuth()) 里 getAuth() 先求值，
+        // 同步抛在构造前就逃出 .catch，整个 hook 裸 reject（第四轮 L3/W3）。
+        let getterError = null
+        const passed = await Promise.resolve().then(() => (typeof getAuth === "function" ? getAuth() : null)).catch((error) => { getterError = error; return null })
+        // 宿主明确报多账号歧义时不得回退磁盘「随便挑一个」再领：与 scheduler 同口径结构化返回。
+        if (getterError?.code === "account_ambiguous" || getterError?.ambiguous) {
+          return { outcome: "failed", message: SKIP_MESSAGE.ambiguous }
+        }
         // 宿主传入的账号记录若缺字段（或只是 stub 的 {data:undefined}），回退到本插件的凭据链。
-        const auth = isAuthRecord(passed) ? passed : await getStoredAuth()
+        // 凭据链的多账号歧义要与 scheduler 同口径：结构化 failed + 可操作文案，不裸抛给宿主。
+        let auth = null
+        if (isAuthRecord(passed)) auth = passed
+        else {
+          try {
+            auth = await Promise.resolve().then(() => getStoredAuth())
+          } catch (error) {
+            if (isAbort(error, signal)) throw error
+            if (error?.code === "account_ambiguous" || error?.ambiguous) {
+              return { outcome: "failed", message: SKIP_MESSAGE.ambiguous }
+            }
+            auth = null
+          }
+        }
         if (signal?.aborted) throw cancelError()
         const eligible = ineligibleResult(auth)
         if (eligible) return eligible
@@ -532,7 +582,7 @@ export const OmniAIPlugin = async (input, options) => {
           if (out?.outcome === "claimed" || out?.outcome === "done") invalidateUsage()
         }, () => {})
         try {
-          return await (signal ? new Promise((resolve, reject) => {
+          const out = await (signal ? new Promise((resolve, reject) => {
             const onSig = () => reject(Object.assign(new Error("请求已取消"), { name: "AbortError", code: "cancelled" }))
             if (signal.aborted) return onSig()
             signal.addEventListener("abort", onSig, { once: true })
@@ -541,6 +591,7 @@ export const OmniAIPlugin = async (input, options) => {
               (e) => { signal.removeEventListener("abort", onSig); reject(e) },
             )
           }) : tickP)
+          return normalizeCheckinResult(out)
         } catch (error) {
           if (isAbort(error, signal)) throw error
           return { outcome: "failed", message: redact(`签到失败：${error?.message ?? error}`) }
@@ -596,7 +647,8 @@ export const OmniAIPlugin = async (input, options) => {
   if (options?.autoCheckin === true) {
     const loop = startAutoCheckin({
       // 插件实例重载时停旧循环，防止多实例共用账号重复签到。
-      onBeforeStart: () => stopAutoCheckin(checkinScope),
+      // 按目录停：用户改了 checkinAccount 后旧槽位的循环也必须停，否则两个循环并存（L2）。
+      onBeforeStart: () => { stopAutoCheckin(checkinScope); stopAutoCheckinForDirectory(options?.checkinDirectory || input?.directory) },
       fetchImpl, getAuth: () => getStoredAuth(options?.checkinAccount ?? "", false),
       session: { ensure: ensureSession },
       status: checkinStatus,
@@ -610,7 +662,10 @@ export const OmniAIPlugin = async (input, options) => {
     })
     plugin._internal.autoCheckin = loop
   } else if (options?.autoCheckin === false) {
+    // 关闭自动签到必须停掉本目录下所有循环：只停当前 scope 时，
+    // 用户改过 checkinAccount 后旧槽位的循环仍在跑（第四轮 L2，实测 alive_after_disable=["omniai#slotA"]）。
     stopAutoCheckin(checkinScope)
+    stopAutoCheckinForDirectory(options?.checkinDirectory || input?.directory)
   }
   return plugin
 }

@@ -75,8 +75,10 @@ test("R2 redeem: account aliases of the SAME resolved account share one claim (o
       assert.equal(out.do_not_retry, true)
     }
     assert.equal(posts, 1, `别名分裂 claim：POST 累计 ${posts} 次（应恰 1 次，其余本地拦截）`)
+    // R4-T5 起 claim 按身份镜像落盘；复审 R4-1 再加邮箱镜像 → uid 键 + key 键 + email 键三份。
+    // 同一账号形状漂移（uid 有/无、email-only）必须共享同一镜像组，别名只影响镜像子集不影响份数。
     const files = readdirSync(join(directory, "omniai-redeem-claims"))
-    assert.equal(files.length, 1, `claim 文件 ${files.length} 份（同一账号+卡密应恰 1 份）`)
+    assert.equal(files.length, 3, `claim 镜像应恰 3 份（uid 键 + key 键 + email 键），实际 ${files.length}`)
   } finally { rmSync(directory, { recursive: true, force: true }) }
 })
 
