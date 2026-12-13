@@ -259,6 +259,8 @@ test("页面：入口壳与回环页都带签到/兑换元素，CSP 允许回环
     assert.match(html, /id="collapsed"/)
     assert.match(html, /setCollapsed/)
     assert.match(html, /postSize\(34\)/)
+    // 回归：读取提示必须在成功路径被清掉，否则数据已渲染、文案还挂着「正在读取签到状态…」
+    assert.match(html, /textContent='';\s*renderStatus\(r\)/)
     assert.ok(!/history\.back\(\)/.test(html), "不得用 history.back 收起")
     assert.match(html, /id="top">/, "顶部工具栏不能默认隐藏，否则收起按钮不可达")
     // 流畅性：内容就绪前不上报高度（避免卡片先缩后涨的抖动），合并到一帧、同值不重发

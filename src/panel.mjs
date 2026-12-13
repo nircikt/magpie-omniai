@@ -329,6 +329,7 @@ try{
 var r=await api('api/status',body);
 if(g!==gen)return;
 if(r.ok===false){current=null;$('hero').hidden=true;$('tiles').hidden=true;$('cal').hidden=true;$('rules').hidden=true;$('status').textContent=r.message||'签到状态读取失败';controls();resize();return}
+$('status').textContent='';
 renderStatus(r);
 }catch(e){
 if(g!==gen)return;
