@@ -12,9 +12,10 @@
 //  信封：成功 {code:0,message:"success",data}; 失败 {code:<HTTP码或字符串>,message}
 import { ApiError, redact } from "./errors.mjs"
 import { SITE, API } from "./provider.mjs"
+import { jwtExpiresMs } from "./auth.mjs"
 
 const TIMEOUT_MS = 15_000
-const AUTH_CODES = new Set(["UNAUTHORIZED", "INVALID_TOKEN", "TOKEN_EXPIRED", "SESSION_EXPIRED"])
+const AUTH_CODES = new Set(["UNAUTHORIZED", "AUTH_UNAUTHORIZED", "INVALID_TOKEN", "TOKEN_EXPIRED", "SESSION_EXPIRED", "401"])
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -29,11 +30,21 @@ export function isAuthCode(code) {
   return AUTH_CODES.has(String(code ?? "").toUpperCase())
 }
 
+// 与 tools.mjs / checkin.mjs / browser-session 同口径（AC4）：站点成功信封严格 code:0；
+// code:200 不是成功码（失败信封可能带 200），success:false / ok:false / error 一律失败。
 function envelopeOk(payload) {
-  if (!payload || typeof payload !== "object") return false
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload.success === false || payload.ok === false || payload.error) return false
   const code = payload.code
   if (code === undefined || code === null) return payload.success === true
-  return code === 0 || code === "0" || code === 200 || code === "200"
+  return code === 0 || code === "0"
+}
+
+// HTTP 200 信封里的业务 5xx/408 表示写操作结果未知，有效状态必须升格为该业务码，
+// 否则调用方按 res.status=200 判成终局失败（兑换双花风险）。
+export function effectiveStatus(res, payload) {
+  const biz = Number(payload?.code)
+  if (res?.ok && Number.isFinite(biz) && (biz >= 500 || biz === 408)) return biz
+  return res?.status || 502
 }
 
 async function apiCall(fetchImpl, path, { method = "GET", jwt = "", body, signal } = {}) {
@@ -57,7 +68,7 @@ async function apiCall(fetchImpl, path, { method = "GET", jwt = "", body, signal
       const code = String(payload?.code ?? res.status)
       const message = redact(String(payload?.message ?? payload?.reason ?? text.slice(0, 300) ?? `HTTP ${res.status}`))
       if (res.status === 401 || isAuthCode(code)) throw new SiteError(401, "session_expired", message || "登录已失效")
-      throw new SiteError(res.status || 502, code || "site_error", message || "站点请求失败")
+      throw new SiteError(effectiveStatus(res, payload), code || "site_error", message || "站点请求失败")
     }
     return payload.data
   })()
@@ -96,10 +107,16 @@ export async function login(fetchImpl, { email, password, signal } = {}) {
 export async function refreshJwt(fetchImpl, refreshToken, { signal } = {}) {
   const data = await apiCall(fetchImpl, "/auth/refresh", { method: "POST", body: { refresh_token: refreshToken }, signal })
   if (!data?.access_token) throw new SiteError(502, "refresh_shape", "续期响应里没有 access_token")
+  const access = String(data.access_token)
+  const expiresIn = Number(data.expires_in)
+  // expires_in 站点标注可选：缺失时从 JWT exp 推算，绝不回 0 让合并记录保留陈旧过期值（续期风暴）。
+  const expires = Number.isFinite(expiresIn) && expiresIn > 0
+    ? Date.now() + expiresIn * 1000
+    : jwtExpiresMs(access)
   return {
-    access: String(data.access_token),
+    access,
     refresh: data.refresh_token ? String(data.refresh_token) : refreshToken,
-    expires: Number.isFinite(Number(data.expires_in)) && Number(data.expires_in) > 0 ? Date.now() + Number(data.expires_in) * 1000 : 0,
+    expires,
   }
 }
 

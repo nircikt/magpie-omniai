@@ -116,12 +116,14 @@ try {
   if (idx < 0) bad("plugin not registered: " + needle)
   else {
     const line = lines[idx]
-    check(/\bon\b/.test(line), "registered and on: " + line.trim())
     // the spec may contain spaces (local path); the tail is "[ (pkgname x.y.z) ] on|off"
+    // on/off 只认行尾状态词：\bon\b 会被 spec 文本里的 "on" 凑出假绿。
     const parsed = line.trim().match(/^(.*?)(?:\s+\(([^)]*)\))?\s+(on|off)\s*$/)
+    check(!!parsed && parsed[3] === "on", "registered and on: " + line.trim())
     const spec = parsed ? parsed[1].trim() : line.trim()
     const shown = parsed && parsed[2] ? (parsed[2].match(/(\d+\.\d+\.\d+)/) || [])[1] : undefined
-    if (shown) check(shown === want, `magpie reports version ${shown} == ${want}`)
+    // 解析不到版本是门禁失败，不是静默跳过（旧 if(shown) 会放行未知版本）。
+    check(shown === want, `magpie reports version ${shown ?? "(unparseable)"} == ${want}`)
     if (/^[A-Za-z]:[\\/]/.test(spec)) {
       const installed = JSON.parse(readFileSync(join(spec, "package.json"), "utf8"))
       check(installed.version === want, `local-path spec version ${installed.version} == ${want}`)
@@ -139,7 +141,7 @@ try {
       } catch { bad("installed package.json unreadable: " + pj) }
     }
     const provider = lines.slice(idx + 1).find((l) => /^\s+\S+\s+\(/.test(l))
-    if (provider) ok("provider: " + provider.trim())
+    check(!!provider, "provider line present under plugin: " + (provider ? provider.trim() : "(missing)"))
     // 陷阱 #6：plugin on ≠ provider on（provider off → 请求全 404）。逐个核对声明的 provider 运行态开关。
     const providerIds = Object.keys(pkg.magpie?.providers ?? {})
     try {

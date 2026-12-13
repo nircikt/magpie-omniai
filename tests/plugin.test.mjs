@@ -1,6 +1,9 @@
 // 工厂与登录/额度行为 —— stub fetch，零联网
 import test from "node:test"
 import assert from "node:assert/strict"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { OmniAIPlugin } from "../index.mjs"
 import { pickKey, subscriptionWindows, listOf } from "../src/omniai-api.mjs"
 
@@ -330,7 +333,7 @@ test("tool execute：Key 类读工具走网关，JWT 类工具纯 Key 返回 nee
   }
 })
 
-test("tool execute：写操作带确认标记，Key 列表脱敏，redeem/update 发正确方法与路径", async () => {
+test("tool execute：写操作带确认标记，Key 列表脱敏，redeem/update 发正确方法与路径", async (t) => {
   const calls = []
   const fetchImpl = router({
     "GET /api/v1/keys": () => json(env([{ id: 7, name: "cli", key: "sk-plaintext-0009", status: "active" }])),
@@ -340,6 +343,9 @@ test("tool execute：写操作带确认标记，Key 列表脱敏，redeem/update
   })
   const auth = { type: "api", key: "sk-tool-0002", access: "jwt-tool-2", expires: Date.now() + 600_000 }
   const plugin = await OmniAIPlugin({ getAuth: async () => auth }, { fetch: fetchImpl })
+  // 持久 claim 隔离到临时目录：不污染真实工作目录，跨运行不互相拦截。
+  const claimDir = mkdtempSync(join(tmpdir(), "omniai-plugin-test-"))
+  t.after(() => { try { rmSync(claimDir, { recursive: true, force: true }) } catch { /* 已清 */ } })
 
   const keys = await plugin.tool.omniai_key_list.execute({}, {})
   assert.equal(keys.count, 1)
@@ -347,7 +353,7 @@ test("tool execute：写操作带确认标记，Key 列表脱敏，redeem/update
   assert.equal(JSON.stringify(keys).includes("sk-plaintext-0009"), false)
 
   assert.equal(plugin.tool.omniai_redeem.needConfirm, true)
-  const redeem = await plugin.tool.omniai_redeem.execute({ code: "CARD-1", confirm: true }, {})
+  const redeem = await plugin.tool.omniai_redeem.execute({ code: "CARD-1", confirm: true }, { directory: claimDir })
   assert.deepEqual(redeem, { ok: true, result: {}, balance: 12, concurrency: 3 })
   assert.deepEqual(calls[0], ["POST", "/api/v1/redeem", { code: "CARD-1" }])
 

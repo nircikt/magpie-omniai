@@ -22,7 +22,9 @@ test("ensure singleflights same refresh token and preserves credentials", async 
       refreshFn: async (_fetch, refresh, { signal }) => {
         refreshCalls += 1
         assert.equal(refresh, "fixture-refresh-token-0001")
-        assert.equal(signal, undefined)
+        // 轮换 POST 用内部屏蔽 signal（调用方取消不得打断已发出的一次性轮换，F3）。
+        assert.ok(signal instanceof AbortSignal)
+        assert.equal(signal.aborted, false)
         await new Promise((resolve) => setTimeout(resolve, 20))
         return freshTokens()
       },
@@ -118,9 +120,13 @@ test("successful rotation is persisted even when cancellation arrives with respo
   let saved = 0
   try {
     const manager = createSessionManager({directory,readAuth:oldAuth,persist:async()=>{saved++;return true},refreshFn:async()=>{ctrl.abort();return freshTokens()}})
-    const result = await manager.ensure(oldAuth(),{scope:'omniai#cancel',signal:ctrl.signal})
-    assert.equal(result.refresh,'rotated-refresh-token-0002')
+    // 调用方自己的 signal 已 abort → 本次等待按取消拒绝；但 flight 屏蔽取消跑到底，
+    // 轮换必须落盘，后续调用收养新链（取消语义与链保全同时成立）。
+    await assert.rejects(manager.ensure(oldAuth(),{scope:'omniai#cancel',signal:ctrl.signal}),{name:'AbortError'})
+    for (let i=0;i<100 && saved<1;i++) await new Promise(r=>setTimeout(r,10))
     assert.equal(saved,1)
+    const adopted = await manager.ensure(oldAuth(),{scope:'omniai#cancel'})
+    assert.equal(adopted.refresh,'rotated-refresh-token-0002')
   } finally {rmSync(directory,{recursive:true,force:true});resetSessionManager()}
 })
 

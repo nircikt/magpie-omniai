@@ -254,7 +254,7 @@ test("过期 access + refresh：锁内调用 session.ensure，status/claim 共�
       assert.equal(auth, oldAuth)
       assert.equal(opts.scope, "session-rotation")
       assert.ok(opts.signal instanceof AbortSignal)
-      assert.ok(existsSync(lockPath(directory, "session-rotation")), "ensure 必须在调度锁内")
+      assert.ok(existsSync(lockPath(directory, `account-${accountKeyOf(oldAuth)}`)), "ensure 必须在调度锁内")
       calls.push("ensure")
       return { ...auth, access: "access-rotated", refresh: "refresh-rotated", expires: Date.now() + 600_000 }
     } },
@@ -266,7 +266,7 @@ test("过期 access + refresh：锁内调用 session.ensure，status/claim 共�
   assert.equal(out.outcome, "claimed")
   assert.equal(ensureCalls, 1)
   assert.deepEqual(calls, ["ensure", "status:access-rotated", "claim:access-rotated"])
-  assert.ok(!existsSync(lockPath(directory, "session-rotation")))
+  assert.ok(!existsSync(lockPath(directory, `account-${accountKeyOf(oldAuth)}`)))
 })
 
 test("session.ensure 的 degraded 标记透传到签到结果", async () => {
@@ -294,7 +294,7 @@ test("session.ensure 内账号歧义：跳过且不写退避、不 POST", async 
   assert.equal(r.calls.status, 0)
   assert.equal(r.calls.claim, 0)
   assert.ok(!existsSync(r.statePath))
-  assert.ok(!existsSync(lockPath(r.directory, "test")))
+  assert.ok(!existsSync(lockPath(r.directory, "account-uid:79")))
 })
 
 test("真实 session-manager 接线：一次续期供同轮 status/claim，下一轮不重复消费 refresh", async () => {
@@ -589,7 +589,7 @@ test("claim 也拿到独立超时 signal：status 正常、claim 超时 → fail
 
 test("锁被存活进程持有 → skipped locked，零请求", async () => {
   const directory = tmp()
-  const dir = lockPath(directory, "test")
+  const dir = lockPath(directory, `account-${accountKeyOf(AUTH)}`)
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, "owner.json"), JSON.stringify({ pid: process.pid, at: Date.now(), token: "other" }))
   const r = runner({ directory })
@@ -605,7 +605,7 @@ test("持有者确认死亡且陈旧 → 原子搬走接管，完成后释放自
   assert.equal(dead.status, 0)
   const directory = tmp()
   const nowMs = 10_000_000
-  const dir = lockPath(directory, "test")
+  const dir = lockPath(directory, `account-${accountKeyOf(AUTH)}`)
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, "owner.json"), JSON.stringify({ pid: dead.pid, at: nowMs - 11 * 60 * 1000, token: "dead" }))
   const r = runner({ directory, now: () => nowMs })
@@ -616,7 +616,7 @@ test("持有者确认死亡且陈旧 → 原子搬走接管，完成后释放自
 
 test("不确定存活（无元数据、mtime 新鲜）→ 保守跳过，不 POST", async () => {
   const directory = tmp()
-  mkdirSync(lockPath(directory, "test"), { recursive: true })
+  mkdirSync(lockPath(directory, `account-${accountKeyOf(AUTH)}`), { recursive: true })
   const r = runner({ directory })
   const out = await r.tick()
   assert.equal(out.skipped, "locked")
@@ -749,8 +749,9 @@ test("stopAutoCheckin(scope) 只停指定实例；无参停全部", () => {
     fetchImpl: async () => { throw new Error("no") },
     status: async () => ({ outcome: "done" }), claim: async () => ({ outcome: "done" }),
   }
-  const a = startAutoCheckin({ ...base, scope: "A" })
-  const b = startAutoCheckin({ ...base, scope: "B" })
+  // 不同配置目录的循环互不影响；同目录只允许一只（scope 变更重载停前任，见 B4 回归）。
+  const a = startAutoCheckin({ ...base, scope: "A", directory: tmp() })
+  const b = startAutoCheckin({ ...base, scope: "B", directory: tmp() })
   const map = globalThis.__magpieOmniaiCheckinLoops
   stopAutoCheckin("A")
   assert.ok(!map.has("A"))
@@ -782,7 +783,7 @@ test("stop() abort 在途请求：tick 返回 skipped aborted，锁被释放", a
   const out = await p
   assert.equal(out.skipped, "aborted")
   assert.equal(signalSeen.aborted, true)
-  assert.ok(!existsSync(lockPath(directory, "stop-abort")), "abort 后锁必须释放")
+  assert.ok(!existsSync(lockPath(directory, `account-${accountKeyOf(AUTH)}`)), "abort 后锁必须释放")
 })
 
 test("重载停旧会 abort 旧实例在途请求", async () => {

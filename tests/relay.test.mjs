@@ -104,8 +104,9 @@ test("SSE 首帧错误跨 chunk 拆分也能识别（流内错误终止）", asy
   const res = await relayWith(async () => sse(parts))
     ("https://sub.omniai.cc/v1/chat/completions", { method: "POST", body: "{}" })
   assert.equal(res.status, 200)
-  const text = await res.text()
-  assert.match(text, /"error"/)
+  // 旧断言 match(text,/"error"/) 把「错误帧被当正文透传」锁成绿灯（假绿实锤）：
+  // 正确行为是流内归一终止，res.text() 必须拒绝。
+  await assert.rejects(() => res.text(), /INVALID_API_KEY|bad|API Key/)
 })
 test("正常 SSE（含 keepalive 注释）完整透传", async () => {
   const chunks = [

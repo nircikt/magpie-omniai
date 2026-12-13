@@ -197,6 +197,11 @@ export async function readErrorBody(res, {
         return { text: Buffer.concat(chunks, cap).toString("utf8"), truncated: true }
       }
       chunks.push(value)
+      // 到达上限立即 cancel，不再 pull 下一块：否则抽干量 = cap + 一整块（目录 2MiB 实证）。
+      if (size >= cap) {
+        await reader.cancel().catch(() => {})
+        return { text: Buffer.concat(chunks, size).toString("utf8"), truncated: true }
+      }
     }
     return { text: Buffer.concat(chunks, size).toString("utf8"), truncated: false }
   } catch {

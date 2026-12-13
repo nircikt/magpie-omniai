@@ -1,9 +1,22 @@
-import { test } from "node:test"
+import { test, after } from "node:test"
 import assert from "node:assert/strict"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { createTools } from "../src/tools.mjs"
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status })
 const auth = { type: "api", key: "sk-fixture-key", access: "jwt-fixture-access", refresh: "refresh-fixture", expires: Date.now() + 3600000 }
-const tools = (fetchImpl, extra = {}) => createTools({ fetchImpl, getAuth: () => auth, ...extra })
+// 兑换 claim 是持久且按账号+卡密去重的；每个测试用独立目录，既不串扰也不污染真实工作目录。
+const claimRoot = mkdtempSync(join(tmpdir(), "omniai-redeem-test-"))
+let claimSeq = 0
+after(() => { try { rmSync(claimRoot, { recursive: true, force: true }) } catch { /* 已清 */ } })
+const tools = (fetchImpl, extra = {}) => {
+  const directory = join(claimRoot, String(++claimSeq))
+  const instance = createTools({ fetchImpl, getAuth: () => auth, ...extra })
+  const redeem = instance.omniai_redeem
+  instance.omniai_redeem = { ...redeem, execute: (args, ctx = {}) => redeem.execute(args, { directory, ...ctx }) }
+  return instance
+}
 
 test("redeem: only strict confirm true permits POST; trimmed code retains case", async () => {
   const calls = [], events = []

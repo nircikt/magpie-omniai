@@ -15,7 +15,13 @@ export function usableJwt(auth, nowMs = Date.now()) {
 // refresh 返回值只合并到期/令牌字段，绝不携带 type:"success"（宿主合并语义）
 export function mergeRefreshedAuth(auth, fresh) {
   const out = { ...(auth ?? {}) }
-  if (fresh?.access) out.access = String(fresh.access)
+  if (fresh?.access) {
+    const changed = String(fresh.access) !== String(auth?.access ?? "")
+    out.access = String(fresh.access)
+    // 新轮换的 access 绝不继承旧记录的过期时刻：expires_in 缺失时保留旧 expires
+    // 会让 jwtUsable 永判过期 → 每次 ensure 再轮换，烧光一次性 refresh 链。
+    if (changed && !(Number.isFinite(fresh?.expires) && fresh.expires > 0)) delete out.expires
+  }
   if (fresh?.refresh) out.refresh = String(fresh.refresh)
   if (Number.isFinite(fresh?.expires) && fresh.expires > 0) out.expires = fresh.expires
   if (out.type === "success") delete out.type

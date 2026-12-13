@@ -43,6 +43,17 @@ export function withAccountLock(client, accountPath, fn) {
     .catch((error) => (callbackRan ? Promise.reject(error) : run()))
 }
 
+// 从 JWT payload 的 exp 推算毫秒到期；非三段/无 exp/解析失败回 0（调用方不得把 0 当「已过期」）。
+export function jwtExpiresMs(token) {
+  const parts = String(token ?? "").split(".")
+  if (parts.length !== 3) return 0
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"))
+    const exp = Number(payload?.exp)
+    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0
+  } catch { return 0 }
+}
+
 // JWT 是否仍可用（提前 60s 视为过期）
 export function jwtUsable(auth, nowMs = Date.now()) {
   const jwt = String(auth?.access ?? "")

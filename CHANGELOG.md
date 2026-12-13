@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.3.2 — 2026-12-13
+
+第二轮全面自检（四路独立审计 + 主代理红证复现），修复 17 个确证缺陷，新增 4 个审计回归文件（35 例）。
+
+### 自动签到调度
+- 单次网络调用超时改为 `Promise.race` 出结论：忽略 AbortSignal 的传输不再让 tick 永挂、inflight 永不释放（旧版整个自动签到循环会静默死亡）。
+- 调度互斥键改为账号粒度（`account-<uid/hash>`）：同一账号经两个槽位并发巡检不再双发领取 POST；scope 变更重载按配置目录停掉前任循环，杜绝新旧双循环。
+- 状态写回改为写时重读 + 独立 `state-rmw` 短锁：多账号/多进程并发不再互相抹掉退避与已领标记。
+- `session.ensure` 续期后仍无可用票（软失败）与抛错同口径写 30 分钟退避，不再每轮巡检重复消费一次性 refresh。
+
+### 会话续期
+- 共享续期 flight 屏蔽调用方 signal：任一调用方取消/超时只脱离自己的等待，已发出的一次性轮换 POST 必须拿到响应并落盘（调用方取消不再丢整条会话链）。
+- 单飞/跨进程锁/last-good 摘要去掉 scope：同 Key+身份+同枚 refresh 的两个槽位共享去重；新增跨进程收养索引 `omniai-refresh-index.json`，锁内先收养再消费。
+- `expires_in` 缺失时从 JWT exp 推算到期；合并续期结果时新 access 绝不继承旧记录的过期时刻（杜绝续期风暴烧链）。
+
+### 兑换与工具
+- 兑换前置持久独占 claim（`wx`+fsync，`omniai-redeem-claims/`）：并发/跨重载同码只发一次 POST；pending/success/损坏记录永久阻止重提（无 TTL），仅确定未发出/确定被拒才释放；claim 写失败零上游执行；歧义结果带机器字段 `do_not_retry:true`。
+- HTTP 200 信封业务 5xx/408 升格为有效状态：兑换不再把「结果未知」判成终局失败诱导重提。
+- `omniai_usage` 空/非 JSON/非对象 200 一律 `invalid_response`（不再伪成功）；body 读取纳入 45s 工具预算。
+- `omniai_models` 透传 `ctx.abort` 到目录 fetch。
+- 额度搭车方用自己的 signal 竞速即时取消，不再抑制发起方成功缓存（AC8）。
+
+### 转发与目录
+- SSE carry 重组顺序修正（block 在前、行尾在后）：跨 chunk 错误帧不再被当 200 正文吞掉；同名旧测试的假绿断言改为 `assert.rejects`。
+- `streamThrough` 改 pull 驱动：背压由 ReadableStream HWM 传导，不再 microtask pump 抽干上游/饿死事件循环（旧版实测 OOM）。
+- 200 顶层业务码（`INVALID_API_KEY`/`USAGE_LIMIT_EXCEEDED` 等）归一错误 Response（带 sign-in/retry-after 头）。
+- Request 形输入显式取回活体 signal；请求 body 读取与取消/45s 预算竞速（undici `text()` 忽略 abort 不再永挂）。
+- relay 与 catalog 出站 `redirect:"error"`：3xx 不再把站点 Key 与用户请求体带出 /v1（loopback 实证）。
+- catalog 读体 1MiB 帽（到达即 cancel）；stale 标记打在浅拷贝上不再污染共享 last-good；force 并入 inflight 去重、finally 只删自己的登记；read/forceRead 接受调用方 signal。
+- 空闲看门按 carry+text 联合判字段行：跨 chunk 拆分的 data 行也续期。
+
+### 信封与门禁
+- `isAuthCode` 补 `AUTH_UNAUTHORIZED` 与数字 401；`envelopeOk` 全站统一只认 `code:0/"0"` 或显式 `success:true`（删 200），200 信封认证失败统一 401 `session_expired`。
+- `readErrorBody` 到达上限立即 cancel（抽干量 ≤ cap，不再 cap+一整块）。
+- verify-release：on/off 只认行尾状态词、版本解析失败是门禁失败而非静默跳过、provider 行缺失计 fail。
+- check：目标版本与 README 版本门改为 package.json 单一真源动态推导。
+
+### 独立复审追加（final-review 子代理实测确证）
+- 兑换 claim 释放区分派发前后（sent 标记）：POST 已派发后取消 = 结果未知，保留 pending + ambiguous，不再删 claim 放行同码二次 POST。
+- 兑换 claim 身份改用解析后的稳定账号键 `accountKeyOf(auth)`（uid 优先）：account 省略/槽位别名/邮箱别名不再分裂出多份 claim。
+- 续期收养链跟随 `chainTip`：索引/内存可能只记录中间跳快照，沿 refresh 追到链尖（按 at 取新、16 跳防环）；链尖不新鲜但 refresh 前进 → 以链尖为基重协调，绝不重消费死票。
+- `runRefresh` 重协调改内部 re-key 循环（换锁不换 flight，≤8 跳守卫）：递归 ensure 在「锁内读回旧槽快照」时形成 flight 互等死锁（实测 HUNG），已消除；锁内旧槽快照不得回退已收养的链尖。
+- 收养索引全文件 RMW 加 `refresh-index` 全局短锁（判 `candidate.ok`，20×25ms 重试），两次索引写入在外锁释放前 await 落盘，关闭旧票重消费窗口。
+- catalog `joinFlight` 引用计数：共享 fetch 只带内部截止 signal，发起方取消不再 error 掉无 signal 搭车方；全部等待者取消才 abort 并按身份摘 inflight（紧随的新调用不被旧取消毒化）；每等待者 once 结算防守卫负数。
+- catalog 超时（timedOut）走失败路径 null→stale last-good，不再被当用户取消重抛 AbortError。
+- 测试隔离与假绿收口：redeem/plugin 测试 claim 落临时目录（不污染真实工作目录、跨运行不互相拦截）；audit2-tools BUG-2 每业务码独立卡密并断言 POST 恰 1 次（原共用卡密被本地 claim 拦截成覆盖盲区）。
+- 新增 tests/audit3-review.test.mjs 七例复审回归（R1/R2/R3/R3b/R4/R5/R5b）。
+
 ## 0.3.1 — 2026-12-13
 
 - 修复 Node 22 CI：在途签到/续期的截止计时器保持引用，避免 Promise 尚未完成时事件循环提前退出（0.3.0 CI 256 pass / 25 cancelled；非业务断言失败）。空闲巡检定时器仍 unref。

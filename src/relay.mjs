@@ -39,9 +39,17 @@ async function sniffJson(res) {
   const repack = () => new Response(text, { status: res.status, statusText: res.statusText, headers })
   let payload
   try { payload = JSON.parse(text) } catch { return repack() }
-  if (payload && typeof payload === "object" && payload.error) {
-    const msg = payload.error?.message ?? String(payload.error)
-    if (msg) return mappedFromHeaders(res, payload)
+  if (payload && typeof payload === "object") {
+    if (payload.error) {
+      const msg = payload.error?.message ?? String(payload.error)
+      if (msg) return errorResponseOf(mappedFromHeaders(res, payload))
+    }
+    // 200 顶层业务码（无 error 包裹）：INVALID_API_KEY / USAGE_LIMIT_EXCEEDED 等
+    // 必须归一错误 Response（带 sign-in/retry-after 头），不能原样 200 透传当回答正文。
+    const codeStr = String(payload.code ?? "").toLowerCase()
+    const successCode = payload.code === undefined || payload.code === null || ["0", "200", "ok", "success"].includes(codeStr)
+    if (!successCode && (payload.message != null || payload.success === false)) return errorResponseOf(mappedFromHeaders(res, payload))
+    if (payload.success === false && payload.message != null) return errorResponseOf(mappedFromHeaders(res, payload))
   }
   return repack()
 }
@@ -125,11 +133,13 @@ export function errorFromSseBlock(block) {
 // peek/carry/errorFromSseBlock 共用同一分帧实现。
 export function scanSseError(carry, text, eof = false) {
   const scanned = collectSseEvents(carry, text, eof)
+  // 重组顺序必须是 block(partial) 在前、未终止行尾(carry) 在后：颠倒会把下一块的
+  // event: error 嵌进 data 行中部 → JSON 解析失败 → 错误帧被当 200 正文吞掉（A1）。
   for (const block of scanned.events) {
     const shaped = errorFromSseBlock(block)
-    if (shaped) return { error: shaped, carry: scanned.carry + scanned.partial }
+    if (shaped) return { error: shaped, carry: scanned.partial + scanned.carry }
   }
-  return { error: null, carry: scanned.carry + scanned.partial }
+  return { error: null, carry: scanned.partial + scanned.carry }
 }
 
 // 立即流式：响应头不等首帧；错误帧在流内归一。空闲/总时长看门狗可禁用，取消必 cancel。
@@ -167,32 +177,36 @@ function streamThrough(res, reader, signal) {
     if (onAbort && signal) signal.removeEventListener("abort", onAbort)
   }
 
+  // pull 驱动：下游不读就不 pull 上游，背压由 ReadableStream HWM 天然传导。
+  // 旧 while+microtask pump 会抽干上游、队列无界，且饿死事件循环（看门狗/abort 全失效，实测 OOM）。
   const stream = new ReadableStream({
     start(controller) {
       ctrl = controller
       onAbort = () => fail(new ApiError(499, CODES.requestCancelled, "请求已取消"))
       if (signal?.aborted) { onAbort(); return }
       signal?.addEventListener("abort", onAbort, { once: true })
-      ;(async () => {
-        try {
-          while (!settled) {
-            const { value, done } = await reader.read()
-            if (done) {
-              const tail = scanSseError(carry, decoder.decode(), true)
-              if (tail.error) { fail(asApiError(0, tail.error)); return }
-              break
-            }
-            const text = decoder.decode(value, { stream: true })
-            if (/^(?:data|event|id|retry):/m.test(text)) lastDataAt = Date.now()
-            if (carry.length + text.length > CARRY_MAX) carry = carry.slice(-64 * 1024)
-            const scanned = scanSseError(carry, text)
-            carry = scanned.carry
-            if (scanned.error) { fail(asApiError(0, scanned.error)); return }
-            controller.enqueue(value)
-          }
-          if (!settled) { settled = true; cleanup(); controller.close() }
-        } catch (err) { fail(err) }
-      })()
+    },
+    async pull(controller) {
+      if (settled) return
+      try {
+        const { value, done } = await reader.read()
+        if (done) {
+          const tail = scanSseError(carry, decoder.decode(), true)
+          if (tail.error) { fail(asApiError(0, tail.error)); return }
+          settled = true
+          cleanup()
+          controller.close()
+          return
+        }
+        const text = decoder.decode(value, { stream: true })
+        // 跨 chunk 拆分的 data 行也要续期：用 carry+text 联合判字段行，注释不续期。
+        if (/(?:^|[\r\n])(?:data|event|id|retry):/.test(carry + text)) lastDataAt = Date.now()
+        if (carry.length + text.length > CARRY_MAX) carry = carry.slice(-64 * 1024)
+        const scanned = scanSseError(carry, text)
+        carry = scanned.carry
+        if (scanned.error) { fail(asApiError(0, scanned.error)); return }
+        controller.enqueue(value)
+      } catch (err) { fail(err) }
     },
     cancel(reason) {
       settled = true
@@ -230,7 +244,8 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, baseURL, getHeaders =
       }
     })
     try {
-      return await Promise.race([fetchImpl(url, { ...init, headers, signal: ctrl.signal }), abortPromise])
+      // redirect:"error"：3xx 不得把站点 Key 与用户请求体带出 /v1（loopback 实证同域 307 泄露）。
+      return await Promise.race([fetchImpl(url, { ...init, headers, signal: ctrl.signal, redirect: "error" }), abortPromise])
     } finally {
       if (timer) clearTimeout(timer)
       if (outer) outer.removeEventListener("abort", onOuterAbort)
@@ -244,17 +259,57 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, baseURL, getHeaders =
     try { request = new Request(input, init) } catch {
       return errorResponse(400, CODES.invalidRequest, "请求无法构造")
     }
-    if (request.signal?.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+    // undici 的 new Request(input, init) 不继承 input 的活体 signal（只继承已 aborted 状态）：
+    // 宿主以 Request 形传入时必须显式取回，否则取消全失效。
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined) ?? request.signal
+    if (signal?.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
     const incoming = new URL(request.url)
     const path = incoming.pathname.startsWith("/v1/") ? incoming.pathname : `/v1${incoming.pathname}`
     const target = new URL(path + incoming.search, baseURL)
     const method = request.method
-    const body = method === "GET" || method === "HEAD" ? undefined : await request.text()
+    let body
+    if (method !== "GET" && method !== "HEAD") {
+      // undici 的 text() 对流式 body 忽略 abort：用受控 reader 逐块与取消/预算竞速，
+      // 超时/取消时 cancel 未完成的读取（不留孤儿流）；超时 504、用户取消 499。
+      let onBodyAbort = null
+      let bodyTimer = null
+      let timedOut = false
+      const reader = request.body?.getReader?.()
+      try {
+        const stop = new Promise((_, reject) => {
+          const cancel = () => reject(Object.assign(new Error("request body read cancelled"), { name: "AbortError" }))
+          if (signal?.aborted) return cancel()
+          onBodyAbort = cancel
+          signal?.addEventListener("abort", onBodyAbort, { once: true })
+          bodyTimer = setTimeout(() => { timedOut = true; reject(new Error("request body read timeout")) }, 45_000)
+          bodyTimer.unref?.()
+        })
+        if (reader) {
+          const chunks = []
+          for (;;) {
+            const { value, done } = await Promise.race([reader.read(), stop])
+            if (done) break
+            chunks.push(value)
+          }
+          body = Buffer.concat(chunks).toString("utf8")
+        } else {
+          body = await Promise.race([request.text(), stop])
+        }
+      } catch {
+        try { const p = reader?.cancel?.(); p?.catch?.(() => {}) } catch { /* 已锁/已关 */ }
+        return timedOut
+          ? errorResponse(504, CODES.upstream, "请求体读取超时", { "x-magpie-sign-in": "kept" })
+          : errorResponse(499, CODES.requestCancelled, "请求已取消")
+      } finally {
+        if (onBodyAbort && signal) signal.removeEventListener("abort", onBodyAbort)
+        if (bodyTimer) clearTimeout(bodyTimer)
+      }
+    }
     let res
     try {
-      res = await rawFetch(target, { method, headers: request.headers, body, signal: request.signal }, token)
+      res = await rawFetch(target, { method, headers: request.headers, body, signal }, token)
     } catch (error) {
-      if (request.signal?.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+      if (signal?.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
       if (/timeout/i.test(String(error?.message ?? ""))) {
         return errorResponse(504, CODES.upstream, "上游响应头超时", { "x-magpie-sign-in": "kept" })
       }
@@ -263,7 +318,7 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, baseURL, getHeaders =
     if (!res.ok) return errorResponseOf(mappedFromHeaders(res, await readJsonLoose(res)))
     const ct = (res.headers.get("content-type") ?? "").toLowerCase()
     if (ct.includes("text/event-stream")) {
-      return res.body ? streamThrough(res, res.body.getReader(), request.signal) : res
+      return res.body ? streamThrough(res, res.body.getReader(), signal) : res
     }
     if (BINARY_CT.test(ct)) return res
     return sniffJson(res)

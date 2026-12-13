@@ -14,7 +14,7 @@ const json = (obj, status = 200, headers = {}) =>
 
 // ---------- 1. manifest ----------
 // 目标版本单一真源在 package.json；verify-release.mjs 由它推导 tag，不硬编码版本号。
-const TARGET_VERSION = "0.3.1"
+const TARGET_VERSION = pkg.version
 
 check(pkg.type === "module", "package.json type=module")
 check(pkg.version === TARGET_VERSION, `package.json 版本 = ${TARGET_VERSION}（实际 ${pkg.version}）`)
@@ -281,7 +281,7 @@ const docs = [
   [/npm test/, "README 写 npm test"],
   [/npm run check/, "README 写 npm run check"],
   [/verify-release\.mjs/, "README 写发布验证脚本"],
-  [/\b0\.3\.0\b/, "README 标注 0.3.0"],
+  [new RegExp(`\\b${TARGET_VERSION.replace(/\./g, "\\.")}\\b`), `README 标注当前版本 ${TARGET_VERSION}`],
   [/autoCheckin/, "README 写明自动调度开关"],
   [/omniai_redeem_history/, "README 写明兑换历史工具"],
 ]

@@ -362,22 +362,21 @@ export const OmniAIPlugin = async (input, options) => {
         const ttl = hit?.ok ? (asked ? Math.min(USAGE_TTL_MS, USAGE_ASKED_TTL_MS) : USAGE_TTL_MS) : USAGE_FAIL_TTL_MS
         if (hit && now - hit.at < ttl) return hit.value
 
-        // 发起方负责记账；搭车方带自己的 signal 可即时取消，但绝不写 failedAt / cache
+        // 发起方负责记账；搭车方用自己的 signal 竞速即时取消，绝不触碰 entry 级状态、
+        // 绝不抑制发起方的成功缓存（AC8：搭车取消不得毒化全员）。
         const pending = SHARED.inflight.get(cacheKey)
         if (pending) {
-          const wait = (async () => {
-            try { return await pending.promise }
-            catch (error) {
-              // 发起方超时/取消只影响本次读取：报错但绝不写缓存，也不把账号判成失败
-              return { error: redact(`额度读取失败：${error?.message ?? error}`), windows: [] }
-            }
-          })()
+          const wait = pending.promise.then(
+            (value) => value,
+            (error) => ({ error: redact(`额度读取失败：${error?.message ?? error}`), windows: [] }),
+          )
           if (!signal) return wait
-          const abort = () => pending.riderAbort.abort(signal.reason)
-          if (signal.aborted) abort()
-          else signal.addEventListener("abort", abort, { once: true })
-          try { return await wait }
-          finally { signal.removeEventListener("abort", abort) }
+          if (signal.aborted) return { error: "额度读取已取消", windows: [], cancelled: true }
+          return new Promise((resolve) => {
+            const onAbort = () => resolve({ error: "额度读取已取消", windows: [], cancelled: true })
+            signal.addEventListener("abort", onAbort, { once: true })
+            wait.then((value) => { signal.removeEventListener("abort", onAbort); resolve(value) })
+          })
         }
 
         const ownerSignal = signal ?? undefined
@@ -392,7 +391,7 @@ export const OmniAIPlugin = async (input, options) => {
             reject(new Error("usage timeout"))
           }, USAGE_TIMEOUT_MS)
         })
-        const entry = { promise: null, riderAbort: new AbortController() }
+        const entry = { promise: null }
         // 先登记再 await：并发用户不会各打一次 /usage
         const ownerRaw = (async () => {
           let currentAuth = sessionStore.read(accountScope() || PROVIDER, auth)
@@ -483,7 +482,7 @@ export const OmniAIPlugin = async (input, options) => {
 
         try {
           const value = await entry.promise
-          if (!signal?.aborted && !entry.riderAbort.signal.aborted) {
+          if (!signal?.aborted) {
             SHARED.cache.set(cacheKey, { at: Date.now(), ok: !value?.error, value })
             pruneUsageCache()
           }
@@ -491,7 +490,7 @@ export const OmniAIPlugin = async (input, options) => {
         } catch (error) {
           if (!timedOut && isAbort(error, merged)) throw error
           const value = { error: redact(`额度读取失败：${error?.message ?? error}`), windows: [] }
-          if (!signal?.aborted && !entry.riderAbort.signal.aborted) {
+          if (!signal?.aborted) {
             SHARED.cache.set(cacheKey, { at: Date.now(), ok: false, value })
             pruneUsageCache()
           }

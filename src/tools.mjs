@@ -3,10 +3,12 @@
 // 端点是 Sub2API 用户面（JWT，/api/v1）和网关（Key，/v1）；错误信息绝不 String(object)。
 import { API, BASE } from "./provider.mjs"
 import { tokenOf, jwtUsable } from "./auth.mjs"
-import { SiteError, isAuthCode, listOf } from "./omniai-api.mjs"
+import { SiteError, isAuthCode, listOf, effectiveStatus } from "./omniai-api.mjs"
+import { acquireClaim, settleClaim } from "./redeem-claims.mjs"
+import { accountKeyOf } from "./scheduler.mjs"
 
 const TOOL_TIMEOUT_MS = 45_000
-const UA = "magpie-omniai tool/0.3.0"
+const UA = "magpie-omniai tool/0.3.2"
 
 const str = (v, max = 500) => String(v ?? "").trim().slice(0, max)
 const errText = (e) => {
@@ -55,7 +57,7 @@ function envelopeOk(payload) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload.success === false || payload.ok === false || payload.error) return false
   const code = payload.code
   if (code === undefined || code === null) return payload.success === true
-  return code === 0 || code === "0" || code === 200 || code === "200"
+  return code === 0 || code === "0"
 }
 
 function compact(value, depth = 0) {
@@ -83,7 +85,8 @@ async function readEnvelope(res, fallback = {}) {
     const code = String(payload?.code ?? res.status)
     const message = str(payload?.message ?? payload?.reason ?? (typeof text === "string" ? text.slice(0, 300) : "")) || `HTTP ${res.status}`
     if (res.status === 401 || isAuthCode(code)) throw new SiteError(401, "session_expired", message)
-    throw new SiteError(res.status || 502, code || "site_error", message)
+    // 200 信封业务 5xx/408 = 写结果未知，有效状态升格为业务码（兑换不得判终局失败）。
+    throw new SiteError(effectiveStatus(res, payload), code || "site_error", message)
   }
   return payload?.data ?? fallback
 }
@@ -191,17 +194,27 @@ export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {}
         throwIfAborted(ctx, args)
         const key = tokenOf(auth)
         if (!key) throw Object.assign(new Error("need sign in：请先登录 OmniAI"), { code: "need_sign_in" })
-        const res = await timedFetch(fetchImpl, `${BASE}/usage`, {
+        // body 读取必须在 timedFetch 的 consume 内受 45s 预算约束；空/非 JSON/非对象 200
+        // 一律 invalid_response，绝不伪成功（BUG-4）。
+        const payload = await timedFetch(fetchImpl, `${BASE}/usage`, {
           method: "GET",
           headers: { accept: "application/json", "user-agent": UA, authorization: `Bearer ${key}` },
-        }, ctx, args)
-        const text = await res.text()
-        let payload = null
-        try { payload = JSON.parse(text) } catch { payload = null }
-        if (!res.ok || payload?.success === false || payload?.ok === false || payload?.error || (payload?.code !== undefined && !envelopeOk(payload))) {
-          const message = str(payload?.message ?? payload?.error?.message ?? text.slice(0, 300)) || `HTTP ${res.status}`
-          throw new SiteError(res.status, String(payload?.code ?? res.status), message)
-        }
+        }, ctx, args, async (res) => {
+          const text = await res.text()
+          let parsed = null
+          try { parsed = JSON.parse(text) } catch {
+            throw Object.assign(new Error("站点响应格式异常"), { code: "invalid_response" })
+          }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw Object.assign(new Error("站点响应格式异常"), { code: "invalid_response" })
+          }
+          if (!res.ok || !envelopeOk(parsed)) {
+            const message = str(parsed?.message ?? parsed?.error?.message ?? text.slice(0, 300)) || `HTTP ${res.status}`
+            if (res.status === 401 || isAuthCode(String(parsed?.code ?? res.status))) throw new SiteError(401, "session_expired", message)
+            throw new SiteError(effectiveStatus(res, parsed), String(parsed?.code ?? res.status), message)
+          }
+          return parsed
+        })
         const data = compact(payload?.data ?? payload ?? {})
         if (args?.detail) return { ok: true, usage: data }
         const selected = {}
@@ -220,9 +233,10 @@ export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {}
         throwIfAborted(ctx, args)
         const key = tokenOf(auth)
         if (!key) throw Object.assign(new Error("need sign in：请先登录 OmniAI"), { code: "need_sign_in" })
+        const signal = signalOf(ctx, args)
         const models = catalog?.forceRead && args?.force
-          ? await catalog.forceRead(key)
-          : await catalog.read(key, { force: !!args?.force })
+          ? await catalog.forceRead(key, { signal })
+          : await catalog.read(key, { force: !!args?.force, signal })
         const ids = Object.keys(models ?? {})
         return { ok: true, count: ids.length, models: ids }
       },
@@ -281,13 +295,40 @@ export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {}
         const deadline = Date.now() + 48_000
         const boundedCtx = { ...ctx, abort: AbortSignal.any([signalOf(ctx, args), AbortSignal.timeout(48_000)].filter(Boolean)) }
         const { jwt, auth } = await requireJwt(getAuth, boundedCtx, args)
+        // AO1：非幂等写在调上游之前落盘独占 claim；pending/success/损坏一律阻止重提，
+        // 跨重载/跨进程同码只发一次 POST；claim 写失败零上游执行。
+        // 身份用解析后的稳定账号键（uid 优先）：args.account 别名/省略不得分裂出多份 claim。
+        const claim = acquireClaim(ctx?.directory, accountKeyOf(auth), code)
+        if (!claim.ok) {
+          if (claim.reason === "already_redeemed") return { ok: false, do_not_retry: true, submitted: false, message: "该卡密已兑换成功，请勿重复提交" }
+          if (claim.reason === "claim_io") throw Object.assign(new Error("兑换前置记录写入失败，未提交兑换；请稍后重试"), { code: "claim_write_failed" })
+          return { ok: false, ambiguous: true, do_not_retry: true, submitted: false, message: "该卡密存在未决兑换记录（结果未知）；请先调用 omniai_redeem_history 查询，勿重复提交" }
+        }
         const redeemArgs = { ...args, deadline }
         let data
-        try { data = await siteWrite(fetchImpl, "POST", "/redeem", jwt, { code }, ctx, redeemArgs) }
-        catch (error) {
-          if (error instanceof SiteError && error.status < 500 && error.status !== 408) throw new SiteError(error.status, "redeem_failed", "兑换未成功，请检查兑换记录与账号状态")
-          return { ok: false, ambiguous: true, message: "兑换提交结果未知；请调用 omniai_redeem_history 查询记录，勿直接重复提交" }
+        // sent 标记区分「确定未发出」与「已派发后取消」：后者结果未知，claim 必须保留。
+        let sent = false
+        const trackedFetch = (...a) => { sent = true; return fetchImpl(...a) }
+        try {
+          throwIfAborted(boundedCtx, redeemArgs)
+          data = await siteWrite(trackedFetch, "POST", "/redeem", jwt, { code }, ctx, redeemArgs)
+        } catch (error) {
+          // 确定未发出（派发前取消）→ 释放 claim 可重试；确定被拒（4xx 非 408）→ 释放；
+          // 已派发后取消与其余（5xx/408/超时/坏响应）结果未知 → 保留 claim，永久阻止同码重提。
+          if (error?.name === "AbortError" || error?.code === "cancelled") {
+            if (!sent) {
+              settleClaim(claim.path, "failed_definite")
+              throw error
+            }
+            return { ok: false, ambiguous: true, do_not_retry: true, message: "兑换请求已发出但被取消，结果未知；请调用 omniai_redeem_history 查询记录，勿直接重复提交" }
+          }
+          if (error instanceof SiteError && error.status < 500 && error.status !== 408) {
+            settleClaim(claim.path, "failed_definite")
+            throw new SiteError(error.status, "redeem_failed", "兑换未成功，请检查兑换记录与账号状态")
+          }
+          return { ok: false, ambiguous: true, do_not_retry: true, message: "兑换提交结果未知；请调用 omniai_redeem_history 查询记录，勿直接重复提交" }
         }
+        settleClaim(claim.path, "success")
         const errors = []
         const cacheError = await mutated("redeem", args.account)
         if (cacheError) errors.push(cacheError)

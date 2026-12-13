@@ -1,4 +1,4 @@
-# MISSION — magpie-omniai 每日签到与兑换 0.3.0
+# MISSION — magpie-omniai 全面自检第2轮（基线0.3.1）
 
 ## GOAL
 把 OmniAI 每日自动签到与兑换码功能完整接入 magpie-omniai：核实真实接口、导入指定站点会话且保留 API Key、自动签到调度与兑换历史/余额更新、测试审查、GitHub 发布及 magpie 装机实测，最后清理本会话临时文件。
@@ -40,7 +40,8 @@
 - 旧 chat/completions 路线：站点 400 `chat_completions_disabled`，勿回退。
 
 ## NEXT
-v0.3.0 bf3d2fa已发布装机，verify-release 0fail（含字节指纹），provider test responses✓，SSE 200/DONE/OK/无error。会话槽omniai#mmi9kd已导入，Key保持；autoCheckin=true/checkinAccount精确绑定，真实账本done到次日午夜；宿主历史/签到工具成功、余额1601.76。CI Node22的deadline unref导致256pass/25cancelled已修；Node22.23.5与24.21.0现各282/282、check全绿。下一步发布装机0.3.1、CI全绿、清理。
+第二轮全面审计修复与独立复审已完成；Node24.21/Node22.24均325/325测试、325/325自检通过，43例新增审计回归。复审确证的refresh flight互等死锁改内部re-key循环；索引锁判candidate.ok且await落盘；catalog全取消摘inflight；兑换已派发取消保留claim。最终补请求体预算耗尽504并cancel reader。待commit/main推送→CI双矩阵→tag v0.3.2/Release→固定SHA装机→provider on/test和真实只读工具验证→verify-release→临时物清理。宿主PID1880全程不重启。
+
 - 当前宿主0.1.5560；BUG#1未复发；4份配置备份时间戳20261213-041625。
 - 最新281/281、check328/328（15测试文件）；无host写回跨工厂恢复、并发重登、基础槽宿主续期、非阻塞sidecar锁、degraded缓存不覆Key均已回归。
 - 真机只读导入校验通过：1枚本站浏览器候选，refresh存在、Key归属一致；余额1658.7497694。真实历史1条；今日done，streak2，nextReset=2026-12-14T00:00:00+08:00。尚未宿主导入；无新兑换码所以无兑换POST。

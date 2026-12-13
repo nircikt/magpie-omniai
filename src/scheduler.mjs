@@ -245,6 +245,8 @@ export function createCheckinRunner({
   let inflight = null
 
   // 每次网络调用一个独立超时窗口；stop 的 abort 同步联动。
+  // 超时必须 race 出结论：只 abort 不 race 时，忽略 signal 的传输会让 tick 永挂，
+  // inflight 永不释放 → 整个自动签到循环静默死亡（实测复现 HANG_CONFIRMED）。
   async function callWithTimeout(fn) {
     const ctrl = new AbortController()
     const onStop = () => ctrl.abort()
@@ -252,19 +254,39 @@ export function createCheckinRunner({
       if (stopSignal.aborted) ctrl.abort()
       else stopSignal.addEventListener("abort", onStop, { once: true })
     }
-    // In-flight work owns a referenced deadline; only idle loop timers are unref'ed.
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+    let timer
+    const deadline = new Promise((_, reject) => {
+      // In-flight work owns a referenced deadline; only idle loop timers are unref'ed.
+      timer = setTimeout(() => {
+        ctrl.abort()
+        reject(Object.assign(new Error("checkin step timeout"), { name: "AbortError", code: "step_timeout" }))
+      }, timeoutMs)
+    })
+    const work = Promise.resolve().then(() => fn(ctrl.signal))
+    work.catch(() => {})   // 超时后迟到的拒绝不得成为未处理拒绝
     try {
-      return await fn(ctrl.signal)
+      return await Promise.race([work, deadline])
     } finally {
       clearTimeout(timer)
       if (stopSignal) stopSignal.removeEventListener("abort", onStop)
     }
   }
 
-  function persist(state, entry, account) {
-    state[account] = entry
-    return writeState(sPath, state)
+  // 写时重读 + 独立 state 短锁：tick 开头的快照跨网络 await 已陈旧，
+  // 整份写回会抹掉其它 scope/进程期间写入的账号条目（丢更新 → 重复巡检/丢退避）。
+  async function persist(_state, entry, account) {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const lock = acquireLock(directory, "state-rmw", { now, staleMs: 5_000 })
+      if (lock.ok) {
+        try {
+          const fresh = readState(sPath)
+          fresh[account] = entry
+          return writeState(sPath, fresh)
+        } finally { releaseLock(lock) }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    return false   // 拿不到锁如实 degraded，绝不裸写覆盖他人
   }
 
   async function tickOnce() {
@@ -293,7 +315,9 @@ export function createCheckinRunner({
       return { skipped: "not_due", account, periodKey: localDay }
     }
 
-    const lock = acquireLock(directory, scope, { now, staleMs: lockStaleMs })
+    // 互斥键 = 资源粒度（账号+日），不是 scope：同一账号经两个槽位（omniai 与 omniai#slot）
+    // 并发巡检时，scope 锁互不排斥会双发领取 POST。账号锁 + 锁内重读 isDue 才保证同日只领一次。
+    const lock = acquireLock(directory, `account-${account}`, { now, staleMs: lockStaleMs })
     if (!lock.ok) return { skipped: "locked", account, reason: lock.reason }
     try {
       // 拿到锁后重读账本：别的进程可能刚领完
@@ -319,7 +343,16 @@ export function createCheckinRunner({
             sessionDegraded = ensured.degraded === true
           }
           jwt = usableJwt(auth, jwtStillValid)
-          if (!jwt) return { skipped: "no_site_session", account, ...(sessionDegraded ? { degraded: true } : {}) }
+          if (!jwt) {
+            // ensure 已尝试续期但票仍不可用（软失败）：与抛错路径同口径写退避，
+            // 否则每轮巡检都再消费一次轮换 refresh（无限 churn/风控暴露）。
+            entry.lastOutcome = "session_unusable"
+            entry.lastAttemptAt = nowMs
+            entry.nextAttemptAt = nowMs + retryMs
+            const persisted = await persist(state, entry, account)
+            if (!persisted) log("checkin: persist degraded state=false")
+            return { skipped: "no_site_session", account, degraded: true, persisted }
+          }
         } catch (error) {
           if (stopSignal?.aborted) return { skipped: "aborted", account }
           // ensure 内发现账号歧义与 getAuth 歧义同语义：不选号、不写退避、不 POST。
@@ -361,7 +394,7 @@ export function createCheckinRunner({
           t: new Date(nowMs).toISOString(), account, event: "done", day: periodKey,
           ...(st?.streak !== undefined && st?.streak !== null ? { streak: st.streak } : {}),
         })
-        const persisted = persist(state, entry, account)
+        const persisted = await persist(state, entry, account)
         const degraded = !persisted || !ledgerPersisted
         if (degraded) log(`checkin: persist degraded state=${persisted} ledger=${ledgerPersisted}`)
         return { outcome: "done", account, periodKey, persisted, ledgerPersisted, degraded: degraded || sessionDegraded }
@@ -370,7 +403,7 @@ export function createCheckinRunner({
         entry.ineligibleDay = periodKey
         entry.lastOutcome = "ineligible"
         entry.nextAttemptAt = resetAt ?? nextBeijingMidnight(nowMs)
-        const persisted = persist(state, entry, account)
+        const persisted = await persist(state, entry, account)
         if (!persisted) log("checkin: persist degraded state=false")
         return { outcome: "ineligible", account, periodKey, persisted, degraded: !persisted || sessionDegraded }
       }
@@ -380,7 +413,7 @@ export function createCheckinRunner({
         entry.lastOutcome = st?.outcome === "inactive" ? "inactive" : (st?.outcome ?? "unknown")
         entry.lastAttemptAt = nowMs
         entry.nextAttemptAt = nowMs + retryMs
-        const persisted = persist(state, entry, account)
+        const persisted = await persist(state, entry, account)
         if (!persisted) log("checkin: persist degraded state=false")
         return { outcome, account, periodKey, persisted, degraded: !persisted || sessionDegraded }
       }
@@ -413,7 +446,7 @@ export function createCheckinRunner({
         // failed / inactive / 其它：退避，不当成已领
         entry.nextAttemptAt = nowMs + retryMs
       }
-      const persisted = persist(state, entry, account)
+      const persisted = await persist(state, entry, account)
       const degraded = !persisted || ledgerPersisted === false
       if (degraded) log(`checkin: persist degraded state=${persisted} ledger=${ledgerPersisted}`)
       return {
@@ -458,6 +491,14 @@ export function startAutoCheckin(options = {}) {
   const map = loopMap()
   const existing = map.get(scope)
   if (existing?.stop) existing.stop()
+  // 同一配置目录只允许一只自动签到循环：scope 变更重载（如 omniai → omniai#slot）时，
+  // 只停新 scope 会泄漏旧循环，新旧并存同账号 → 双 POST。按目录停掉前任（含 kickoff）。
+  const dirKey = workDir(options.directory)
+  for (const [s, h] of [...map.entries()]) {
+    if (s !== scope && h?.directory === dirKey) {
+      try { h.stop() } catch { /* 旧句柄已失效 */ }
+    }
+  }
   // 旧版单句柄迁移：一并停掉，避免双循环
   const legacy = globalThis[LEGACY_GLOBAL_KEY]
   if (legacy?.stop) {
@@ -485,6 +526,7 @@ export function startAutoCheckin(options = {}) {
   if (typeof kickoff?.unref === "function") kickoff.unref()
   const handle = {
     scope,
+    directory: dirKey,
     timer,
     kickoff,
     tick: runner.tick,
