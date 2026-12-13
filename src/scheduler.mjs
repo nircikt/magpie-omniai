@@ -81,6 +81,28 @@ export function accountKeyOf(auth) {
   return "default"
 }
 
+// 稳定凭据身份：同 Key 始终映射同一互斥锁，不随记录形状（uid 有/无、数字/字符串）分裂。
+// accountKeyOf 保留 uid 账本/跨 Key 互斥；lockKeyOf 同时用于凭据锁和持久账本镜像，防止串行后重复领取。
+export function lockKeyOf(auth) {
+  const key = String(auth?.key ?? "").trim()
+  if (key) return `key:${hashKey(key)}`
+  return accountKeyOf(auth)
+}
+
+// 账号/凭据互斥锁带等待预算：并发通道（host hook 与 scheduler）串行化而非立即跳过，
+// 后手等到锁释放后重读账本/状态得「已领」结论（exactly-once）。仅对 held 重试；
+// lock_io 等持久错误立即跳过；超预算仍 held → skipped locked（绝不删他人锁）。
+async function acquireWait(directory, name, { now, staleMs, waitMs }) {
+  const budget = Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0
+  const deadline = Date.now() + budget
+  for (;;) {
+    const lock = acquireLock(directory, name, { now, staleMs })
+    if (lock.ok) return lock
+    if (lock.reason !== "held" || Date.now() >= deadline) return lock
+    await new Promise((r) => setTimeout(r, 25))
+  }
+}
+
 // 北京时间次日 00:00 的毫秒（站点 next_reset_at 缺失时的兜底）
 export function nextBeijingMidnight(nowMs = Date.now()) {
   const day = beijingDay(nowMs)
@@ -101,6 +123,22 @@ export function isDue({ entry = {}, periodKey, nowMs = Date.now() }) {
   const next = Number(entry?.nextAttemptAt ?? 0)
   if (Number.isFinite(next) && next > nowMs) return false
   return true
+}
+
+// 两个别名都作权威闸门：优先同日已领，其次无资格，最后取更晚的退避；旧形状遗留条目不能漏判。
+function entryOf(state, identities, periodKey) {
+  const entries = identities.map((id) => state[id]).filter((e) => e && typeof e === "object" && !Array.isArray(e))
+  const selected = entries.find((e) => e.lastClaimDay === periodKey)
+    ?? entries.find((e) => e.ineligibleDay === periodKey)
+    ?? entries.sort((a, b) => (Number(b.nextAttemptAt) || 0) - (Number(a.nextAttemptAt) || 0))[0]
+  return { ...selected }
+}
+
+// 只透传宿主签到契约字段；不复制任意上游/凭据属性，避免把 access/Key 带进日志。
+function hostFields(result) {
+  return Object.fromEntries(["credit", "streak", "until", "message", "summary"]
+    .filter((key) => result?.[key] !== undefined)
+    .map((key) => [key, result[key]]))
 }
 
 function usableJwt(auth, jwtStillValid) {
@@ -238,6 +276,7 @@ export function createCheckinRunner({
   retryMs = RETRY_MS,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   lockStaleMs = DEFAULT_LOCK_STALE_MS,
+  lockWaitMs = 2_500,
   stopSignal,
 }) {
   const sPath = statePath(directory)
@@ -274,13 +313,14 @@ export function createCheckinRunner({
 
   // 写时重读 + 独立 state 短锁：tick 开头的快照跨网络 await 已陈旧，
   // 整份写回会抹掉其它 scope/进程期间写入的账号条目（丢更新 → 重复巡检/丢退避）。
-  async function persist(_state, entry, account) {
+  async function persist(_state, entry, identities) {
     for (let attempt = 0; attempt < 20; attempt++) {
       const lock = acquireLock(directory, "state-rmw", { now, staleMs: 5_000 })
       if (lock.ok) {
         try {
           const fresh = readState(sPath)
-          fresh[account] = entry
+          // One atomic state write commits the uid entry and stable credential alias together.
+          for (const identity of identities) fresh[identity] = entry
           return writeState(sPath, fresh)
         } finally { releaseLock(lock) }
       }
@@ -305,26 +345,37 @@ export function createCheckinRunner({
     if (!auth || typeof auth !== "object") return { skipped: "no_auth" }
 
     const account = accountKeyOf(auth)
-    let entry = state[account] && typeof state[account] === "object" ? { ...state[account] } : {}
-    // 先判资格与退避，再在锁内续期；过期但带 refresh 的账号必须有机会进入 session.ensure。
+    const credential = lockKeyOf(auth)
+    const identities = [...new Set([account, credential])]
+    // 先判资格，再在锁内统一判退避/已领并补齐旧版账本镜像；不发额外 status。
     if (!hasSiteSession(auth)) return { skipped: "no_site_session", account }
 
     const localDay = beijingDay(nowMs)
-    // 退避/同日已领对 status 同样生效：不到期连状态请求都不发
-    if (!isDue({ entry, periodKey: localDay, nowMs })) {
-      return { skipped: "not_due", account, periodKey: localDay }
-    }
+    let entry
 
     // 互斥键 = 资源粒度（账号+日），不是 scope：同一账号经两个槽位（omniai 与 omniai#slot）
     // 并发巡检时，scope 锁互不排斥会双发领取 POST。账号锁 + 锁内重读 isDue 才保证同日只领一次。
-    const lock = acquireLock(directory, `account-${account}`, { now, staleMs: lockStaleMs })
+    // 带等待预算：host hook 与 scheduler 并发时后手等到锁释放再重读，得「已领」结论而非静默跳过。
+    const lock = await acquireWait(directory, `account-${account}`, { now, staleMs: lockStaleMs, waitMs: lockWaitMs })
     if (!lock.ok) return { skipped: "locked", account, reason: lock.reason }
     try {
-      // 拿到锁后重读账本：别的进程可能刚领完
+      // 凭据锁（Key 优先的稳定身份）：同账号异记录形状（uid 有/无）accountKeyOf 会分裂，
+      // 锁只负责串行：后手还必须读取同一个 credential 账本。顺序固定 account→cred 防死锁。
+      const cred = await acquireWait(directory, `cred-${credential}`, { now, staleMs: lockStaleMs, waitMs: lockWaitMs })
+      if (!cred.ok) return { skipped: "locked", account, reason: cred.reason }
+      try {
+      // 拿到锁后重读 uid 与 credential 两个账本；任一形状已完成/退避，都不能再发 status/POST。
       state = readState(sPath)
-      entry = state[account] && typeof state[account] === "object" ? { ...state[account] } : {}
+      entry = entryOf(state, identities, localDay)
       if (!isDue({ entry, periodKey: localDay, nowMs })) {
-        return { skipped: "not_due", account, periodKey: localDay }
+        const done = entry.lastClaimDay === localDay
+        // 补齐缺失镜像（旧版只有 uid 条目）：一次原子写，不产生第二个重复周期。
+        const persisted = await persist(state, entry, identities)
+        return {
+          skipped: "not_due",
+          ...(done ? { outcome: "done", ...hostFields(entry) } : {}),
+          account, periodKey: localDay, persisted,
+        }
       }
 
       // getAuth 只读当前凭据，不在调度锁外续期。纯 Key 没有站点会话，仍直接跳过。
@@ -349,7 +400,7 @@ export function createCheckinRunner({
             entry.lastOutcome = "session_unusable"
             entry.lastAttemptAt = nowMs
             entry.nextAttemptAt = nowMs + retryMs
-            const persisted = await persist(state, entry, account)
+            const persisted = await persist(state, entry, identities)
             if (!persisted) log("checkin: persist degraded state=false")
             return { skipped: "no_site_session", account, degraded: true, persisted }
           }
@@ -390,20 +441,22 @@ export function createCheckinRunner({
         entry.lastClaimDay = periodKey
         entry.nextAttemptAt = resetAt ?? nextBeijingMidnight(nowMs)
         entry.lastOutcome = "done"
+        // 保留宿主契约读数，后续同日 tick 的 done 结论仍带 streak/until/message。
+        Object.assign(entry, hostFields({ ...st, summary: undefined }))
         const ledgerPersisted = appendLedger(lPath, {
           t: new Date(nowMs).toISOString(), account, event: "done", day: periodKey,
           ...(st?.streak !== undefined && st?.streak !== null ? { streak: st.streak } : {}),
         })
-        const persisted = await persist(state, entry, account)
+        const persisted = await persist(state, entry, identities)
         const degraded = !persisted || !ledgerPersisted
         if (degraded) log(`checkin: persist degraded state=${persisted} ledger=${ledgerPersisted}`)
-        return { outcome: "done", account, periodKey, persisted, ledgerPersisted, degraded: degraded || sessionDegraded }
+        return { outcome: "done", account, periodKey, ...hostFields(st), persisted, ledgerPersisted, degraded: degraded || sessionDegraded }
       }
       if (st?.outcome === "ineligible") {
         entry.ineligibleDay = periodKey
         entry.lastOutcome = "ineligible"
         entry.nextAttemptAt = resetAt ?? nextBeijingMidnight(nowMs)
-        const persisted = await persist(state, entry, account)
+        const persisted = await persist(state, entry, identities)
         if (!persisted) log("checkin: persist degraded state=false")
         return { outcome: "ineligible", account, periodKey, persisted, degraded: !persisted || sessionDegraded }
       }
@@ -413,7 +466,7 @@ export function createCheckinRunner({
         entry.lastOutcome = st?.outcome === "inactive" ? "inactive" : (st?.outcome ?? "unknown")
         entry.lastAttemptAt = nowMs
         entry.nextAttemptAt = nowMs + retryMs
-        const persisted = await persist(state, entry, account)
+        const persisted = await persist(state, entry, identities)
         if (!persisted) log("checkin: persist degraded state=false")
         return { outcome, account, periodKey, persisted, degraded: !persisted || sessionDegraded }
       }
@@ -434,6 +487,7 @@ export function createCheckinRunner({
         entry.lastClaimDay = String(result?.periodKey || periodKey)
         entry.nextAttemptAt = parseWhen(result?.until) ?? resetAt ?? nextBeijingMidnight(nowMs)
         if (outcome === "claimed") entry.lastCredit = result?.credit ?? null
+        Object.assign(entry, hostFields(result))
         ledgerPersisted = appendLedger(lPath, {
           t: new Date(nowMs).toISOString(), account, event: outcome, day: entry.lastClaimDay,
           ...(result?.credit !== undefined && result?.credit !== null ? { credit: result.credit } : {}),
@@ -446,13 +500,16 @@ export function createCheckinRunner({
         // failed / inactive / 其它：退避，不当成已领
         entry.nextAttemptAt = nowMs + retryMs
       }
-      const persisted = await persist(state, entry, account)
+      const persisted = await persist(state, entry, identities)
       const degraded = !persisted || ledgerPersisted === false
       if (degraded) log(`checkin: persist degraded state=${persisted} ledger=${ledgerPersisted}`)
       return {
         outcome, account, periodKey: entry.lastClaimDay ?? periodKey, persisted, degraded: degraded || sessionDegraded,
+        ...hostFields(result),
         ...(ledgerPersisted !== null ? { ledgerPersisted } : {}),
-        ...(result?.credit !== undefined ? { credit: result.credit } : {}),
+      }
+      } finally {
+        releaseLock(cred)
       }
     } finally {
       releaseLock(lock)
@@ -555,4 +612,4 @@ export function stopAutoCheckin(scope) {
   if (handle?.stop) handle.stop()
 }
 
-export const SCHEDULER_EXPORTS = ["workDir", "statePath", "ledgerPath", "readState", "writeState", "appendLedger", "accountKeyOf", "nextBeijingMidnight", "isDue", "lockPath", "acquireLock", "releaseLock", "createCheckinRunner", "startAutoCheckin", "stopAutoCheckin"]
+export const SCHEDULER_EXPORTS = ["workDir", "statePath", "ledgerPath", "readState", "writeState", "appendLedger", "accountKeyOf", "lockKeyOf", "nextBeijingMidnight", "isDue", "lockPath", "acquireLock", "releaseLock", "createCheckinRunner", "startAutoCheckin", "stopAutoCheckin"]

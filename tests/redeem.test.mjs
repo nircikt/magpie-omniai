@@ -125,13 +125,21 @@ test("redeem: observed success survives cancellation before GET and callback fai
   assert.ok(!JSON.stringify(out).includes(auth.access))
 })
 
-test("redeem: every error envelope rejects with zero mutation, no retry and no code echo", async () => {
+test("redeem: error envelopes reject or stay ambiguous with zero mutation, no retry and no code echo", async () => {
+  // 明确终局 4xx → redeem_failed 释放可重试；200 信封无明确失败类别（success:false / 矛盾 code:0 / 坏形状）
+  // 对非幂等写是结果未知 → ambiguous + do_not_retry 保留 claim，绝不判终局放行重提（第三轮 BUG-4）。
   for (const body of [{ code: 400 }, { code: 0, success: false }, { code: 0, ok: false }, { code: 0, error: { message: "failed" } }, { success: false }, []]) {
     let hits = 0, mutations = 0
     const t = tools(async () => { hits++; return json({ ...body, message: "MiXeD-card " + auth.access }) }, { onMutation: () => mutations++ })
-    const err = await t.omniai_redeem.execute({ code: "MiXeD-card", confirm: true }).then(() => null, (e) => e)
-    assert.equal(err?.code, "redeem_failed")
-    assert.ok(!err.message.includes("MiXeD-card"))
+    const out = await t.omniai_redeem.execute({ code: "MiXeD-card", confirm: true }).then((v) => ({ value: v }), (e) => ({ error: e }))
+    if (body.code === 400) {
+      assert.equal(out.error?.code, "redeem_failed")
+      assert.ok(!out.error.message.includes("MiXeD-card"))
+    } else {
+      assert.equal(out.value?.ambiguous, true, JSON.stringify(out))
+      assert.equal(out.value?.do_not_retry, true)
+      assert.ok(!JSON.stringify(out.value).includes("MiXeD-card"))
+    }
     assert.equal(hits, 1)
     assert.equal(mutations, 0)
   }

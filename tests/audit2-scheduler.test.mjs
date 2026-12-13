@@ -79,7 +79,7 @@ test("B3 回归：两个 scope 并发写同一 state 文件，两个账号条目
   const mk = (uid, scope) => createCheckinRunner({
     directory, scope, now: () => nowMs,
     fetchImpl: noFetch, jwtStillValid: validJwt,
-    getAuth: async () => ({ key: `sk-a…{uid}`, access: JWT, metadata: { uid } }),
+    getAuth: async () => ({ key: `sk-a…${uid}`, access: JWT, metadata: { uid } }),
     status: async () => { await wait(); return { outcome: "pending", summary: { periodKey: beijingDay(nowMs) } } },
     claim: async () => ({ outcome: "claimed", credit: 1, periodKey: beijingDay(nowMs) }),
   })

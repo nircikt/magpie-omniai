@@ -26,7 +26,7 @@ import {
 import { keyUsage } from "./src/usage-key.mjs"
 import { checkinStatus, claimCheckin, ineligibleResult, jwtStillValid } from "./src/checkin.mjs"
 import { importSiteSession } from "./src/browser-session.mjs"
-import { startAutoCheckin, stopAutoCheckin } from "./src/scheduler.mjs"
+import { startAutoCheckin, stopAutoCheckin, createCheckinRunner } from "./src/scheduler.mjs"
 import { refreshTokenOf, mergeRefreshedAuth } from "./src/session.mjs"
 import { createSessionManager } from "./src/session-manager.mjs"
 import { createSessionStore } from "./src/session-store.mjs"
@@ -350,7 +350,7 @@ export const OmniAIPlugin = async (input, options) => {
       },
 
       async usage(getAuth, _provider, opts = {}) {
-        const auth = await getAuth().catch(() => null)
+        const auth = await Promise.resolve().then(() => typeof getAuth === "function" ? getAuth() : null).catch(() => null)
         const key = tokenOf(auth)
         if (!key) return { windows: [] }
         const signal = opts?.signal
@@ -379,9 +379,10 @@ export const OmniAIPlugin = async (input, options) => {
           })
         }
 
-        const ownerSignal = signal ?? undefined
+        // 共享读取只带内部截止 signal（ctrl），不带任何调用方 signal：发起方/搭车方取消
+        // 都只脱离自己的等待，绝不 abort 共享 work、绝不毒化他人（AC8，与 catalog joinFlight 同口径）。
+        // 记账与清理收在共享 promise 内、与调用方取消解耦；内部 15s 超时兜底防孤儿。
         const ctrl = new AbortController()
-        const merged = ownerSignal ? AbortSignal.any([ownerSignal, ctrl.signal]) : ctrl.signal
         let timer
         let timedOut = false
         const timeout = new Promise((_, reject) => {
@@ -391,24 +392,22 @@ export const OmniAIPlugin = async (input, options) => {
             reject(new Error("usage timeout"))
           }, USAGE_TIMEOUT_MS)
         })
-        const entry = { promise: null }
-        // 先登记再 await：并发用户不会各打一次 /usage
-        const ownerRaw = (async () => {
+        const work = (async () => {
           let currentAuth = sessionStore.read(accountScope() || PROVIDER, auth)
           let refreshPromise = null
           const ensureJwt = () => {
             if (jwtUsable(currentAuth)) return Promise.resolve(String(currentAuth.access ?? ""))
             if (!currentAuth?.refresh) throw new SiteError(401, "session_expired", "额度会话已过期")
             refreshPromise ??= (async () => {
-              currentAuth = await ensureSession(currentAuth, { signal: merged })
+              currentAuth = await ensureSession(currentAuth, { signal: ctrl.signal })
               return String(currentAuth.access ?? "")
             })()
             return refreshPromise
           }
           const readOnce = async () => {
             // Key 级额度是权威；JWT 级 progress / me 只是补充。纯 Key 也能读到 Key 级窗口。
-            const keyTask = keyUsage(fetchImpl, key, { signal: merged }).catch((e) => {
-              if (isAbort(e, merged)) throw e
+            const keyTask = keyUsage(fetchImpl, key, { signal: ctrl.signal }).catch((e) => {
+              if (isAbort(e, ctrl.signal)) throw e
               return []
             })
             const jwtTask = (async () => {
@@ -416,12 +415,12 @@ export const OmniAIPlugin = async (input, options) => {
               const token = await ensureJwt()
               if (!token) return null
               const [progress, user] = await Promise.all([
-                subscriptionProgress(fetchImpl, token, { signal: merged }),
-                me(fetchImpl, token, { signal: merged }).catch(() => null),
+                subscriptionProgress(fetchImpl, token, { signal: ctrl.signal }),
+                me(fetchImpl, token, { signal: ctrl.signal }).catch(() => null),
               ])
               return { progress, user }
             })().catch(error => {
-              if (isAbort(error, merged)) throw error
+              if (isAbort(error, ctrl.signal)) throw error
               return { degraded: true }
             })
             const [keyWindows, jwtData] = await Promise.all([keyTask, jwtTask])
@@ -463,7 +462,7 @@ export const OmniAIPlugin = async (input, options) => {
           try {
             return await readOnce()
           } catch (error) {
-            if (!timedOut && isAbort(error, merged)) throw error
+            if (!timedOut && isAbort(error, ctrl.signal)) throw error
             if (error instanceof SiteError && (error.status === 401 || isAuthCode(error.code))) {
               // JWT 过期但 Key 仍有效：绝不清登录态，只报额度不可用
               return { error: "额度会话已过期（不影响聊天）", windows: [] }
@@ -471,75 +470,77 @@ export const OmniAIPlugin = async (input, options) => {
             return { error: redact(`额度读取失败：${error?.message ?? error}`), windows: [] }
           }
         })()
-        const owner = ownerRaw.catch((error) => {
-          if (!timedOut && isAbort(error, merged)) throw error
-          return { error: redact(`额度读取失败：${error?.message ?? error}`), windows: [] }
-        })
-        entry.promise = Promise.race([owner, timeout])
-        // 同一个 race 只 await 一次；先挂 noop catch，避免超时 reject 变成未处理拒绝把进程带崩
-        entry.promise.catch(() => {})
-        SHARED.inflight.set(cacheKey, entry)
-
-        try {
-          const value = await entry.promise
-          if (!signal?.aborted) {
+        // 共享 promise 自己记账 + 清理：调用方取消不影响成功缓存，也不留孤儿 inflight/timer。
+        const entry = { promise: null }
+        entry.promise = Promise.race([work, timeout]).then(
+          (value) => {
             SHARED.cache.set(cacheKey, { at: Date.now(), ok: !value?.error, value })
             pruneUsageCache()
-          }
-          return value
-        } catch (error) {
-          if (!timedOut && isAbort(error, merged)) throw error
-          const value = { error: redact(`额度读取失败：${error?.message ?? error}`), windows: [] }
-          if (!signal?.aborted) {
+            return value
+          },
+          (error) => {
+            if (!timedOut && isAbort(error, ctrl.signal)) throw error
+            const value = { error: redact(`额度读取失败：${error?.message ?? error}`), windows: [] }
             SHARED.cache.set(cacheKey, { at: Date.now(), ok: false, value })
             pruneUsageCache()
-          }
-          return value
-        } finally {
-          clearTimeout(timer)
-          SHARED.inflight.delete(cacheKey)
-        }
+            return value
+          },
+        )
+        entry.promise.catch(() => {})
+        entry.promise.finally(() => { clearTimeout(timer); SHARED.inflight.delete(cacheKey) }).catch(() => {})
+        SHARED.inflight.set(cacheKey, entry)
+
+        // 发起方与搭车方同口径：只用自己的 signal 竞速脱离，不触碰共享状态。
+        if (!signal) return entry.promise
+        if (signal.aborted) return { error: "额度读取已取消", windows: [], cancelled: true }
+        return new Promise((resolve, reject) => {
+          const onAbort = () => resolve({ error: "额度读取已取消", windows: [], cancelled: true })
+          signal.addEventListener("abort", onAbort, { once: true })
+          entry.promise.then(
+            (value) => { signal.removeEventListener("abort", onAbort); resolve(value) },
+            (error) => { signal.removeEventListener("abort", onAbort); reject(error) },
+          )
+        })
       },
 
-      // 每日签到：magpie auth.checkin hook。ensureJwt 一次，401 不标 sign_in_expired。
+      // 每日签到：magpie auth.checkin hook。驱动与内部 scheduler 共享文件账号锁/凭据锁/
+      // 共享 state 退避/账本的同一巡检核心（R1/R2）：host 通道不再绕过互斥与退避。
+      // 调用方取消只脱离自己并上抛 AbortError（G6）；共享核心屏蔽取消跑到底落盘。
       async checkin(getAuth, _provider, opts = {}) {
+        const signal = opts?.signal
+        const cancelError = () => Object.assign(new Error("请求已取消"), { name: "AbortError", code: "cancelled" })
+        if (signal?.aborted) throw cancelError()
         // 宿主的 getAuth 可能是同步/异步、也可能缺省；两种形状都归一成 auth | null
         const passed = await Promise.resolve(typeof getAuth === "function" ? getAuth() : null).catch(() => null)
         // 宿主传入的账号记录若缺字段（或只是 stub 的 {data:undefined}），回退到本插件的凭据链。
         const auth = isAuthRecord(passed) ? passed : await getStoredAuth()
+        if (signal?.aborted) throw cancelError()
         const eligible = ineligibleResult(auth)
         if (eligible) return eligible
-        const signal = opts?.signal
-        let currentAuth = sessionStore.read(accountScope() || PROVIDER, auth)
-        let refreshPromise = null
-        const ensureJwt = () => {
-          if (jwtUsable(currentAuth)) return Promise.resolve(String(currentAuth.access ?? ""))
-          if (!currentAuth?.refresh) return Promise.resolve("")
-          // 同轮 status/claim 共享一次 refresh；局部记录同步 expires/refresh，绝不拿已轮换旧票再刷。
-          refreshPromise ??= (async () => {
-            currentAuth = await ensureSession(currentAuth, { signal })
-            return String(currentAuth.access ?? "")
-          })()
-          return refreshPromise
-        }
-        const call = async (fn) => {
-          const token = await ensureJwt()
-          if (!token) return { outcome: "failed", message: "站点登录已过期，请重新导入会话" }
-          return fn(fetchImpl, token, { signal })
-        }
+        if (typeof auth !== "object") return { outcome: "failed", message: "站点登录已过期，请重新导入会话" }
+        const directory = options?.checkinDirectory || input?.directory
+        const scope = accountScope() || PROVIDER
+        const runner = createCheckinRunner({
+          directory, scope, fetchImpl, getAuth: () => auth,
+          session: { ensure: ensureSession }, status: checkinStatus, claim: claimCheckin,
+          jwtStillValid,
+        })
+        const tickP = runner.tick()
+        // 共享核心独立于调用方跑到底：取消只让调用方脱离等待，绝不 abort 核心（否则 claim 已派发
+        // 却因取消丢账本）。核对结论落在共享 promise 上，调用方是否已脱离都照常失效缓存。
+        void tickP.then((out) => {
+          if (out?.outcome === "claimed" || out?.outcome === "done") invalidateUsage()
+        }, () => {})
         try {
-          let status
-          try {
-            status = await call(checkinStatus)
-          } catch (error) {
-            if (isAbort(error, signal)) throw error
-            status = null
-          }
-          // 仅明确可签才提交，写请求结果未知时先查状态，不重复 POST。
-          if (status?.outcome !== "pending") return status ?? { outcome: "failed", message: "签到状态读取失败，请稍后重查" }
-          const result = await call(claimCheckin)
-          if (result?.outcome === "claimed" || result?.outcome === "done") invalidateUsage()
-          return currentAuth?.degraded ? { ...result, degraded: true } : result
+          return await (signal ? new Promise((resolve, reject) => {
+            const onSig = () => reject(Object.assign(new Error("请求已取消"), { name: "AbortError", code: "cancelled" }))
+            if (signal.aborted) return onSig()
+            signal.addEventListener("abort", onSig, { once: true })
+            tickP.then(
+              (v) => { signal.removeEventListener("abort", onSig); resolve(v) },
+              (e) => { signal.removeEventListener("abort", onSig); reject(e) },
+            )
+          }) : tickP)
         } catch (error) {
           if (isAbort(error, signal)) throw error
           return { outcome: "failed", message: redact(`签到失败：${error?.message ?? error}`) }
@@ -562,6 +563,8 @@ export const OmniAIPlugin = async (input, options) => {
     // 宿主 client.auth.get 实测是 {data:undefined} stub，不可用
     tool: createTools({
       fetchImpl,
+      // claim 根固定为插件稳定目录，与工具调用的项目工作目录（ctx.directory）解耦，防跨目录双花。
+      claimDirectory: options?.sessionDirectory || options?.checkinDirectory || input?.directory,
       getAuth: async (account, ctx) => {
         const auth = await getStoredAuth(account)
         if (!auth) return null
@@ -572,6 +575,9 @@ export const OmniAIPlugin = async (input, options) => {
         }
       },
       onMutation: invalidateUsage,
+      // 真实插件工具与 host hook / 内部 scheduler 共用同一巡检核心（共享 state/锁/凭据镜像）；
+      // 这里只传延迟回调，不在工厂初始化时调用 plugin，避免 TDZ/初始化次序问题。
+      onCheckin: (auth, signal) => plugin.auth.checkin(() => auth, {}, { signal }),
       catalog,
     }),
 

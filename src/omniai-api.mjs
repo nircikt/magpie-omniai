@@ -39,11 +39,11 @@ function envelopeOk(payload) {
   return code === 0 || code === "0"
 }
 
-// HTTP 200 信封里的业务 5xx/408 表示写操作结果未知，有效状态必须升格为该业务码，
-// 否则调用方按 res.status=200 判成终局失败（兑换双花风险）。
+// HTTP 200 信封里的业务码是权威状态：4xx 终局拒绝、5xx/408 写结果未知，都必须升格，
+// 否则调用方按 res.status=200 判错（兑换把未知/拒绝误判终局 → 双花；业务 400 仍带 200）。
 export function effectiveStatus(res, payload) {
   const biz = Number(payload?.code)
-  if (res?.ok && Number.isFinite(biz) && (biz >= 500 || biz === 408)) return biz
+  if (res?.ok && Number.isFinite(biz) && biz >= 400) return biz
   return res?.status || 502
 }
 

@@ -1,4 +1,4 @@
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -7,6 +7,9 @@ import { OmniAIPlugin } from '../index.mjs'
 import { withAccountLock } from '../src/auth.mjs'
 
 const json = data => new Response(JSON.stringify({ code: 0, data }), { headers: { 'content-type': 'application/json' } })
+const ciDirs = []
+const ciDir = () => { const dir = mkdtempSync(join(tmpdir(), 'omniai-ci-')); ciDirs.push(dir); return dir }
+after(() => { for (const dir of ciDirs) rmSync(dir, { recursive: true, force: true }) })
 
 test('browser login authorize is immediate; reads only inside explicit callback', async () => {
   let calls = 0
@@ -26,7 +29,7 @@ test('checkin hook does not retry a failed POST and keeps chat key intact', asyn
   const plugin = await OmniAIPlugin({}, {fetch: async (url, init) => {
     if (init.method === 'POST') { posts++; throw new Error('connection lost') }
     return json({enabled: true, checked_in: false, can_checkin: true})
-  }})
+  }, checkinDirectory: ciDir()})
   const result = await plugin.auth.checkin(() => auth, {}, {})
   assert.equal(result.outcome, 'failed')
   assert.equal(posts, 1)
@@ -38,7 +41,7 @@ test('checkin hook does not submit after unreadable status', async () => {
   const plugin = await OmniAIPlugin({}, {fetch: async (_, init) => {
     if (init.method === 'POST') posts++
     return new Response('{}', {status: 503})
-  }})
+  }, checkinDirectory: ciDir()})
   const result = await plugin.auth.checkin(() => ({access:'test-session', expires:Date.now()+600_000}), {}, {})
   assert.equal(result.outcome, 'failed')
   assert.equal(posts, 0)
@@ -186,7 +189,7 @@ test('checkin status and claim share one rotated refresh token and updated expir
       return json({amount:10,streak:1})
     }
     return json({enabled:true,checked_in:false,can_checkin:true,period_key:'2026-12-13',next_reset_at:'2026-12-14T00:00:00+08:00'})
-  }})
+  }, checkinDirectory: ciDir()})
   const result = await plugin.auth.checkin(() => ({key:'sk-rotation',access:'jwt-expired',refresh:'r-original',expires:Date.now()-1000}), {}, {})
   assert.equal(result.outcome, 'claimed')
   assert.equal(refreshes, 1)

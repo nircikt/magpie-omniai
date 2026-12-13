@@ -1,6 +1,9 @@
 // 每日签到 —— stub fetch，零联网，真实源码 import
-import test from "node:test"
+import test, { after } from "node:test"
 import assert from "node:assert/strict"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { checkinStatus, claimCheckin, ineligibleResult, jwtStillValid, CHECKIN_EXPORTS, beijingDay, checkinSummary } from "../src/checkin.mjs"
 import { OmniAIPlugin } from "../index.mjs"
 
@@ -10,6 +13,9 @@ const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } })
 const exp = (n) => `t.${Buffer.from(JSON.stringify({ exp: n })).toString("base64url")}.s`
 const JWT = exp(4102444800)
+const ciDirs = []
+const ciDir = prefix => { const dir = mkdtempSync(join(tmpdir(), prefix)); ciDirs.push(dir); return dir }
+after(() => { for (const dir of ciDirs) rmSync(dir, { recursive: true, force: true }) })
 
 function router(routes) {
   return async (url, init = {}) => {
@@ -89,7 +95,7 @@ test("auth.checkin 集成：状态 pending 时必须真的去领取（今天第�
     if (u.endsWith("/api/checkin/status")) return json({ code: 0, data: { checked_in: false, can_checkin: true } })
     return json({ code: 0, data: { amount: 0.3 } })
   }
-  const plugin = await OmniAIPlugin({ getAuth: async () => ({ type: "api", key: "sk-x", access: JWT, expires: Date.now() + 600_000 }) }, { fetch: fetchImpl })
+  const plugin = await OmniAIPlugin({ getAuth: async () => ({ type: "api", key: "sk-x", access: JWT, expires: Date.now() + 600_000 }) }, { fetch: fetchImpl, checkinDirectory: ciDir("omniai-ci-today-") })
   const out = await plugin.auth.checkin(async () => ({ type: "api", key: "sk-x", access: JWT, expires: Date.now() + 600_000 }), {}, {})
   assert.equal(out.outcome, "claimed", `必须领到奖励，实际 ${JSON.stringify(out)}`)
   assert.ok(hits.some((h) => h.endsWith("/api/checkin")), "必须打过领取端点")
@@ -101,7 +107,7 @@ test("auth.checkin 集成反例：status 空 data → 绝不发 POST 领取", as
     hits.push(`${init.method ?? "GET"} ${url}`)
     return json({ code: 0, data: {} })
   }
-  const plugin = await OmniAIPlugin({ getAuth: async () => ({ type: "api", key: "sk-x", access: JWT, expires: Date.now() + 600_000 }) }, { fetch: fetchImpl })
+  const plugin = await OmniAIPlugin({ getAuth: async () => ({ type: "api", key: "sk-x", access: JWT, expires: Date.now() + 600_000 }) }, { fetch: fetchImpl, checkinDirectory: ciDir("omniai-ci-empty-") })
   const out = await plugin.auth.checkin(async () => ({ type: "api", key: "sk-x", access: JWT, expires: Date.now() + 600_000 }), {}, {})
   assert.notEqual(out.outcome, "claimed")
   assert.notEqual(out.outcome, "pending")

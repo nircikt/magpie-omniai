@@ -48,10 +48,11 @@ export function acquireClaim(directory, account, code) {
 }
 
 // state: "success"（保留，永久阻止同码重提）| "failed_definite"（确定未发出/确定被拒 → 释放可重试）。
+// 返回 false 表示落盘/释放失败：调用方必须如实上报（claim 仍 pending），不得静默吞掉。
 export function settleClaim(path, state) {
+  const tmp = `${path}.tmp-${process.pid}`
   try {
     if (state === "failed_definite") { unlinkSync(path); return true }
-    const tmp = `${path}.tmp-${process.pid}`
     const fd = openSync(tmp, "w")
     try {
       writeFileSync(fd, JSON.stringify({ state, at: new Date().toISOString() }))
@@ -59,5 +60,8 @@ export function settleClaim(path, state) {
     } finally { closeSync(fd) }
     renameSync(tmp, path)
     return true
-  } catch { return false }
+  } catch {
+    try { unlinkSync(tmp) } catch { /* 临时文件清理失败留给下次保守判定 */ }
+    return false
+  }
 }

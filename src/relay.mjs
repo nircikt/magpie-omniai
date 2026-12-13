@@ -13,45 +13,251 @@ const TTFB_TIMEOUT_MS = timeoutEnv("OMNIAI_TTFB_MS", 60_000)     // 0 = 禁用
 const IDLE_TIMEOUT_MS = timeoutEnv("OMNIAI_IDLE_MS", 120_000)    // 0 = 禁用
 const TOTAL_TIMEOUT_MS = timeoutEnv("OMNIAI_TOTAL_MS", 15 * 60_000) // 0 = 禁用
 const IDLE_POLL_MS = 5_000
-const ERROR_BODY_MS = 5_000
+const ERROR_BODY_MS = timeoutEnv("OMNIAI_ERROR_BODY_MS", 5_000)
 const ERROR_BODY_BYTES = 64 * 1024
+// 有界前缀探测帽：只用于识别 HTTP 200 顶层业务失败信封；成功正文原样转发，不套此帽。
+// 超过此帽仍无法完整解析的错误信封按「不可判 → 原样透传」处理（限制见 review-relay 测试）。
+const ERROR_ENVELOPE_BYTES = 256 * 1024
 const CARRY_MAX = 1024 * 1024
 
 const BINARY_CT = /(image|audio|video|octet-stream|application\/pdf)/i
 const OUTBOUND_HEADERS = new Set(["content-type", "accept", "accept-language", "user-agent", "authorization"])
+
+const cancelReadable = (thing, reason) => {
+  try {
+    const p = thing?.cancel?.(reason)
+    if (p && typeof p.catch === "function") p.catch(() => {})
+  } catch { /* 已锁/已关 */ }
+}
+const abortOf = (signal) => signal?.reason instanceof Error
+  ? signal.reason
+  : Object.assign(new Error("请求已取消"), { name: "AbortError", code: "cancelled" })
+
+// 真实增量扫描：状态跨 chunk 保留，每个字符只扫一次（O(n) 而非每轮重扫的 O(n²)）。
+// end>=0 = 顶层对象/数组已闭合；offset 是该闭合位置在完整 prefixText 中的绝对下标。
+function newJsonScan() {
+  return { offset: 0, started: false, depth: 0, inString: false, escaped: false, end: -1, invalid: false }
+}
+function scanJsonChunk(state, text) {
+  if (state.end >= 0 || state.invalid) return state.end
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (!state.started) {
+      if (/\s/.test(ch)) continue
+      if (ch !== "{" && ch !== "[") { state.invalid = true; state.offset += i + 1; return -1 }
+      state.started = true
+    }
+    if (state.inString) {
+      if (state.escaped) state.escaped = false
+      else if (ch === "\\") state.escaped = true
+      else if (ch === '"') state.inString = false
+      continue
+    }
+    if (ch === '"') state.inString = true
+    else if (ch === "{" || ch === "[") state.depth++
+    else if (ch === "}" || ch === "]") {
+      state.depth--
+      if (state.depth === 0) { state.end = state.offset + i + 1; return state.end }
+      if (state.depth < 0) { state.invalid = true; state.offset += i + 1; return -1 }
+    }
+  }
+  state.offset += text.length
+  return -1
+}
+function parseJsonAt(text, end) {
+  if (end <= 0) return null
+  try {
+    const value = JSON.parse(text.slice(0, end))
+    return value && typeof value === "object" ? value : null
+  } catch { return null }
+}
 
 function mappedFromHeaders(res, payload) {
   const raw = res.headers.get("retry-after")
   return asApiError(res.status, payload, { retryAfter: raw === null ? undefined : retryAfterSeconds(raw) })
 }
 
-async function readJsonLoose(res) {
-  const { text } = await readErrorBody(res, { timeoutMs: ERROR_BODY_MS, maxBytes: ERROR_BODY_BYTES })
-  try { return JSON.parse(text) } catch { return { message: text.slice(0, 800) } }
+// 错误体读取也受 caller signal 约束：代理 res.body 让 readErrorBody 用我们持有的 reader，
+// abort 时可直接 cancel 挂起的读取；无 signal 时走原路径。
+async function readJsonLoose(res, signal) {
+  // 无 signal 时绝不先 getReader()：否则 body 被锁，readErrorBody 二次 getReader 抛
+  // TypeError 被吞成空文本 → 错误文案/映射丢失（lead review 确证）。
+  if (!signal) {
+    const { text } = await readErrorBody(res, { timeoutMs: ERROR_BODY_MS, maxBytes: ERROR_BODY_BYTES })
+    try { return JSON.parse(text) } catch { return { message: text.slice(0, 800) } }
+  }
+  const reader = res?.body?.getReader?.()
+  if (!reader) {
+    const { text } = await readErrorBody(res, { timeoutMs: ERROR_BODY_MS, maxBytes: ERROR_BODY_BYTES })
+    try { return JSON.parse(text) } catch { return { message: text.slice(0, 800) } }
+  }
+  let onAbort = null
+  let cancelled = false
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => { cancelled = true; reject(abortOf(signal)) }
+  })
+  aborted.catch(() => {})
+  if (signal.aborted) onAbort()
+  else signal.addEventListener("abort", onAbort, { once: true })
+  try {
+    const { text } = await Promise.race([
+      readErrorBody({ body: { getReader: () => reader } }, { timeoutMs: ERROR_BODY_MS, maxBytes: ERROR_BODY_BYTES }),
+      aborted,
+    ])
+    try { return JSON.parse(text) } catch { return { message: text.slice(0, 800) } }
+  } catch {
+    if (!cancelled) return { message: "错误体读取失败" }
+    cancelReadable(reader)
+    return { cancelled: true, message: "请求已取消" }
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort)
+  }
 }
 
-async function sniffJson(res) {
-  const { text } = await readErrorBody(res, { timeoutMs: ERROR_BODY_MS, maxBytes: ERROR_BODY_BYTES })
+// 200 顶层业务失败信封判定（与 omniai-api.envelopeOk 同口径：code:200 不是成功码，B1）。
+// 返回映射后的 ApiError 或 null（成功/不可判）。
+function errorEnvelopeOf(res, payload) {
+  if (!payload || typeof payload !== "object") return null
+  if (payload.error) {
+    const msg = payload.error?.message ?? String(payload.error)
+    if (msg) return mappedFromHeaders(res, payload)
+  }
+  const codeStr = String(payload.code ?? "").toLowerCase()
+  const successCode = payload.code === undefined || payload.code === null || ["0", "ok", "success"].includes(codeStr)
+  if (!successCode && (payload.message != null || payload.success === false)) return mappedFromHeaders(res, payload)
+  if (payload.success === false && payload.message != null) return mappedFromHeaders(res, payload)
+  return null
+}
+
+// 原样转发，但 caller signal 在「已交回 Response 之后」仍绑定整个正文生命周期：
+// abort 时 cancel 上游 reader 并让下游 read() 以取消错误结束；正常 EOF/cancel 均摘监听。
+function forwardStream(readable, signal, meta) {
+  if (!signal || typeof readable?.getReader !== "function") return new Response(readable, meta)
+  const reader = readable.getReader()
+  let settled = false
+  let onAbort = null
+  let abortReject = null
+  let controller = null
+  const abortPromise = new Promise((_, reject) => {
+    abortReject = reject
+    onAbort = () => fail(abortOf(signal))
+  })
+  abortPromise.catch(() => {})
+  const cleanup = () => {
+    if (onAbort && signal) signal.removeEventListener("abort", onAbort)
+    onAbort = null
+  }
+  const fail = (error) => {
+    if (settled) return
+    settled = true
+    cleanup()
+    try { abortReject?.(error) } catch { /* race 已 settle */ }
+    cancelReadable(reader)
+    try { controller?.error(error) } catch { /* controller 已关 */ }
+  }
+  const stream = new ReadableStream({
+    start(c) {
+      controller = c
+      if (signal.aborted) { fail(abortOf(signal)); return }
+      if (onAbort) signal.addEventListener("abort", onAbort, { once: true })
+    },
+    async pull(c) {
+      if (settled) return
+      try {
+        const r = await Promise.race([reader.read(), abortPromise])
+        if (settled) return
+        if (r?.done) { settled = true; cleanup(); c.close(); return }
+        c.enqueue(r.value)
+      } catch (error) { fail(error) }
+    },
+    cancel(reason) {
+      settled = true
+      cleanup()
+      cancelReadable(reader, reason)
+    },
+  })
+  return new Response(stream, meta)
+}
+
+async function sniffJson(res, signal) {
   const headers = new Headers(res.headers)
   headers.delete("content-encoding")
   headers.delete("content-length")
   headers.delete("transfer-encoding")
-  const repack = () => new Response(text, { status: res.status, statusText: res.statusText, headers })
-  let payload
-  try { payload = JSON.parse(text) } catch { return repack() }
-  if (payload && typeof payload === "object") {
-    if (payload.error) {
-      const msg = payload.error?.message ?? String(payload.error)
-      if (msg) return errorResponseOf(mappedFromHeaders(res, payload))
-    }
-    // 200 顶层业务码（无 error 包裹）：INVALID_API_KEY / USAGE_LIMIT_EXCEEDED 等
-    // 必须归一错误 Response（带 sign-in/retry-after 头），不能原样 200 透传当回答正文。
-    const codeStr = String(payload.code ?? "").toLowerCase()
-    const successCode = payload.code === undefined || payload.code === null || ["0", "200", "ok", "success"].includes(codeStr)
-    if (!successCode && (payload.message != null || payload.success === false)) return errorResponseOf(mappedFromHeaders(res, payload))
-    if (payload.success === false && payload.message != null) return errorResponseOf(mappedFromHeaders(res, payload))
+  const meta = { status: res.status, statusText: res.statusText, headers }
+  if (!res.body) {
+    const text = await res.text().catch(() => "")
+    let payload = null
+    try { payload = JSON.parse(text) } catch { payload = null }
+    const err = errorEnvelopeOf(res, payload)
+    return err ? errorResponseOf(err) : new Response(text, meta)
   }
-  return repack()
+  // 成功体不得套错误体帽：tee 一支只 peek 有界前缀判错误信封，另一支原样转发完整原始流。
+  const [peekBranch, forwardBranch] = res.body.tee()
+  let peekReader = null
+  let peekTimer = null
+  let onAbort = null
+  let aborted = false
+  let parsed = null
+  const scan = newJsonScan()
+  const abortPromise = signal ? new Promise((_, reject) => {
+    onAbort = () => { aborted = true; reject(abortOf(signal)) }
+  }) : null
+  abortPromise?.catch(() => {})
+  // 真实 deadline：超时立即让 peek 退出；挂起的 read 由 finally 的 cancel 收掉。
+  const deadline = new Promise((resolve) => {
+    if (ERROR_BODY_MS > 0) peekTimer = setTimeout(() => resolve({ timedOut: true }), ERROR_BODY_MS)
+  })
+  peekTimer?.unref?.()
+  let prefixText = ""
+  try {
+    if (signal) {
+      if (signal.aborted) onAbort()
+      else signal.addEventListener("abort", onAbort, { once: true })
+    }
+    peekReader = peekBranch.getReader()
+    const dec = new TextDecoder()
+    let bytes = 0
+    for (;;) {
+      const reads = [peekReader.read()]
+      if (abortPromise) reads.push(abortPromise)
+      if (ERROR_BODY_MS > 0) reads.push(deadline)
+      const r = await Promise.race(reads)
+      if (r?.timedOut) break     // 慢信封不可判：原样转发，不再缓冲
+      if (r?.done) break
+      if (!r.value?.byteLength) continue
+      // 严格切片：超预算的 chunk 只取剩余字节，绝不把整个大 chunk 解码进 prefixText。
+      const room = ERROR_ENVELOPE_BYTES - bytes
+      const slice = r.value.byteLength > room ? r.value.subarray(0, room) : r.value
+      bytes += slice.byteLength
+      const added = dec.decode(slice, { stream: true })
+      prefixText += added
+      const end = scanJsonChunk(scan, added)
+      if (end > 0) { parsed = parseJsonAt(prefixText, end); break }
+      if (bytes >= ERROR_ENVELOPE_BYTES) break
+    }
+    const tail = dec.decode()
+    if (tail) {
+      prefixText += tail
+      const end = scanJsonChunk(scan, tail)
+      if (end > 0) parsed = parseJsonAt(prefixText, end)
+    }
+  } catch { /* peek 失败按成功转发原始流；abort 走下面的显式判断 */ }
+  finally {
+    if (peekTimer) clearTimeout(peekTimer)
+    if (onAbort && signal) signal.removeEventListener("abort", onAbort)
+    cancelReadable(peekReader)
+  }
+  if (aborted) {
+    cancelReadable(forwardBranch)
+    return errorResponse(499, CODES.requestCancelled, "请求已取消")
+  }
+  const err = errorEnvelopeOf(res, parsed)
+  if (err) {
+    cancelReadable(forwardBranch)
+    return errorResponseOf(err)
+  }
+  return forwardStream(forwardBranch, signal, meta)
 }
 
 // SSE 行状态机：LF / CRLF / CR-only 同一实现，EOF 冲刷 tail。
@@ -248,6 +454,8 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, baseURL, getHeaders =
       return await Promise.race([fetchImpl(url, { ...init, headers, signal: ctrl.signal, redirect: "error" }), abortPromise])
     } finally {
       if (timer) clearTimeout(timer)
+      // 请求阶段结束即摘除 outer 监听；响应体阶段的取消由 streamThrough / forwardStream
+      // 各自绑定并在 EOF/cancel/abort 时清理，避免长寿命 signal 上累积监听。
       if (outer) outer.removeEventListener("abort", onOuterAbort)
     }
   }
@@ -315,12 +523,18 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, baseURL, getHeaders =
       }
       return errorResponse(503, CODES.upstream, `连接 OmniAI 失败：${error?.message ?? error}`, { "x-magpie-sign-in": "kept" })
     }
-    if (!res.ok) return errorResponseOf(mappedFromHeaders(res, await readJsonLoose(res)))
+    if (!res.ok) {
+      const payload = await readJsonLoose(res, signal)
+      if (payload?.cancelled) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+      return errorResponseOf(mappedFromHeaders(res, payload))
+    }
     const ct = (res.headers.get("content-type") ?? "").toLowerCase()
     if (ct.includes("text/event-stream")) {
       return res.body ? streamThrough(res, res.body.getReader(), signal) : res
     }
-    if (BINARY_CT.test(ct)) return res
-    return sniffJson(res)
+    if (BINARY_CT.test(ct)) return res.body
+      ? forwardStream(res.body, signal, { status: res.status, statusText: res.statusText, headers: new Headers(res.headers) })
+      : res
+    return sniffJson(res, signal)
   }
 }

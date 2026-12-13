@@ -40,7 +40,13 @@
 - 旧 chat/completions 路线：站点 400 `chat_completions_disabled`，勿回退。
 
 ## NEXT
-第二轮全面审计修复与独立复审已完成；Node24.21/Node22.24均325/325测试、325/325自检通过，43例新增审计回归。复审确证的refresh flight互等死锁改内部re-key循环；索引锁判candidate.ok且await落盘；catalog全取消摘inflight；兑换已派发取消保留claim。最终补请求体预算耗尽504并cancel reader。待commit/main推送→CI双矩阵→tag v0.3.2/Release→固定SHA装机→provider on/test和真实只读工具验证→verify-release→临时物清理。宿主PID1880全程不重启。
+2026-12-13 09:42 冻结验收：三通道签到统一完成。Node24/Node22各412/412、0fail/0cancelled，check各370项，git diff --check通过。较基线新增87例（9个新增测试文件）；独立复审整改已集成，结果及边界见docs/audit-v0.3.3.md。下一步提交v0.3.3、CI/Release、固定真实SHA装机与live只读工具/聊天验证；发布后的SHA和装机证据记工作区KNOWN_ISSUES，不反复变动发布commit。
+
+2026-12-13 09:35 复审阶段更正：09:10的“全修/完成”仅为初轮中途结论，非最终验收。复审新增签到双别名账本与字段保留、hook取消后核心落账/缓存作废、索引sidecar原子降级与压实读窗口、relay有界增量探测/全生命周期取消/无signal错误体锁、readErrorBody超时EOF区分、usage同步getter回归。索引代理最新全量408/408（仍非冻结，工具签到并入共享核心在进行中）。relay明确限制256KiB/5s外信封原样HTTP200转发。待checkin-final完成工具接线后统一Node22/24矩阵、纠正最终计数、发布装机门禁；尚未commit/tag/push。
+
+2026-12-13 09:10 第三轮全面自检完成（基线4d8b11b=v0.3.2→目标v0.3.3）。四路独立审计 + lead 自查共确证 12 缺陷并全修：lead usage 共享取消投毒；session A1 绑定归一/A2 索引锁丢写；redeem 7 处（claim 根/sent 边界/歧义/畸形行等）；checkin R1 host hook 绕账号锁+R2 退避+R3 异形状分裂；relay B3 大正文被 64KB 帽毁+B1 code:200 口径分叉+B2 readErrorBody 截断。host checkin hook 改驱共享 createCheckinRunner（账号锁+cred 稳定凭据锁+state 退避，取消只脱离调用方抛 AbortError，核心跑到底落盘）。全量 Node24/Node22 各 377/377、check 348/348；独立复审待并入；发布/装机进行中。宿主 PID1880 全程不重启。
+2026-12-13 08:40 第三轮自检进行中（基线4d8b11b=v0.3.2，325/325绿）。四路独立审计子代理（audit4-session/checkin/redeem/relay）攻击第二轮新增代码。lead自查index.mjs装配层确证并修复1缺陷：usage共享读取merged=AbortSignal.any([ownerSignal,ctrl.signal])让发起方取消abort共享work毒化搭车方（探针RIDER_POISONED_BY_OWNER_CANCEL/CALLS=1），且记账挂发起方await抑制成功缓存→改共享work只带ctrl.signal、记账+清理收进共享promise、发起方与搭车方同口径只脱离自己（探针RIDER_OK，tests/audit4-usage.test.mjs U1/U2绿，usage相关45/45绿）。待四路审计结论→集成修复→全量Node22/24+复审→发布v0.3.3装机→KNOWN_ISSUES→清理。宿主PID1880不重启。
+2026-12-13 08:30 第二轮全面审计修复与独立复审已完成；Node24.21/Node22.24均325/325测试、325/325自检通过，43例新增审计回归。复审确证的refresh flight互等死锁改内部re-key循环；索引锁判candidate.ok且await落盘；catalog全取消摘inflight；兑换已派发取消保留claim。最终补请求体预算耗尽504并cancel reader。已发布v0.3.2（4d8b11b）CI双矩阵绿、装机verify-release 0 fail。宿主PID1880全程不重启。
 
 - 当前宿主0.1.5560；BUG#1未复发；4份配置备份时间戳20261213-041625。
 - 最新281/281、check328/328（15测试文件）；无host写回跨工厂恢复、并发重登、基础槽宿主续期、非阻塞sidecar锁、degraded缓存不覆Key均已回归。

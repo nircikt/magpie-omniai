@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.3 — 2026-12-13
+
+第三轮全面自检（四路独立审计 + 主代理复现 + 独立复审），覆盖用量取消、续期索引竞争、兑换防重、签到跨通道与响应体生命周期。Node22 / Node24 各 412/412 测试通过（较基线新增87例、9个新增测试文件），契约与编码检查各370项通过；详见 `docs/audit-v0.3.3.md`。
+
+### 用量与并发（AC8 修正）
+- 共享用量读取仅携带内部 ctrl.signal：发起方取消不再 abort 共享 work 毒化搭车方；记账与 inflight 清理收进共享 promise，owner/rider 同口径只脱离自己，取消不再抑制成功缓存。
+
+### 会话续期
+- `bindingOf` 用 text() 归一 uid（数字/字符串同身份）、email 小写、key 去 Bearer：同账号异记录形状不再分裂出两份续期。
+- 收养索引只在全局锁内 RMW；40×25ms 取锁预算耗尽后以 UUID 临时文件 + rename 发布独立 sidecar，读取合并主索引与 sidecar，避免覆盖并发轮换记录。压实提交后只清已纳入快照，TTL 清理每次最多 128 项；修复 sidecar basename 匹配和压实读窗口。清除一处 U+FFFD 注释。
+
+### 兑换
+- claim 根改用稳定 plugin `claimDirectory`，不再随每次调用的 ctx.directory 漂移；claim 写 tmp 在异常时清理、落盘失败返回 false。
+- `trackedFetch` 仅在 fetchImpl 返回后置 `sent`：同步抛错=未派发释放 claim；200 信封失败=歧义保 claim 且 `do_not_retry:true`；确定 4xx 终局释放；畸形历史行计 degraded 不再混入结果。
+- `effectiveStatus`：200 信封业务码 ≥400 升格有效状态，不再判「未知」诱导重提。
+
+### 签到调度（host hook / 工具 / scheduler 统一）
+- host 原生 `auth.checkin` hook 改驱 `createCheckinRunner`，与内部 scheduler 共享文件账号锁 / state 退避 / 账本；新增 `cred-${lockKeyOf(auth)}` 稳定凭据锁（Key 优先）消除同账号异形状分裂；账号锁带 2500ms 等待预算，双通道并发领取 POST 恰一次。
+- uid 账号条目与 Key 凭据镜像同次原子提交，锁内读取两种别名：即使状态接口仍返回 pending，同 Key 的 uid 有/无记录也只提交一次。顺序已领返回 `{skipped:not_due, outcome:done}`，保留 credit/streak/until/message/summary。
+- 调用方取消只脱离调用方并抛 AbortError，共享核心跑到底落盘；晚到成功仍失效用量缓存，预取消零请求。usage 兼容同步 getter。
+- `omniai_checkin` 工具通过延迟回调复用 host 巡检核心，工具/hook/scheduler 三通道共用防重与退避；standalone createTools 保留直接协议行为。回归测试隔离 checkinDirectory 并等待取消后的后台落账后再清理，避免共享状态串扰。
+
+### 转发与错误体
+- `sniffJson` 改 `body.tee()`：最多 256KiB / 默认 5s 总预算探测完整 JSON 错误信封，增量扫描不随网络分块反复全量解析，成功响应原样完整转发。超预算信封按未知原样透传，可能仍是 HTTP 200；此限制已写 README 和边界测试。
+- caller 取消贯穿 peek、HTTP 错误读取与转发正文，EOF/cancel 时清理监听；修复无 signal 错误读取提前锁住 body 的复审回归。
+- `successCode` 白名单移除 `"200"`（与站点 envelopeOk 同口径）：`code:200` 失败信封归一为 ≥400 错误 Response。
+- `readErrorBody` 超帽用当前块真实字节填满 cap（单块超帽不再清空、跨块不再 NUL 填充）；恰帽多读一次判 EOF。超时 cancel 导致的 `done:true` 仍标记 truncated，不再误认自然 EOF。
+
 ## 0.3.2 — 2026-12-13
 
 第二轮全面自检（四路独立审计 + 主代理红证复现），修复 17 个确证缺陷，新增 4 个审计回归文件（35 例）。

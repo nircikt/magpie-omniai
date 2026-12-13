@@ -70,7 +70,9 @@ test("tool 凭据兜底：宿主不注入 getAuth 时从 plugin-auth.json 读登
   } finally { done() }
 })
 
-test("tool 签到：位置参数契约与 src/checkin.mjs 对齐（fetchImpl, jwt, {signal}）", async () => {
+test("tool 签到：位置参数契约与 src/checkin.mjs 对齐（fetchImpl, jwt, {signal}）", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "omniai-tool-checkin-"))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
   const calls = []
   const fetchImpl = async (url, init) => {
     calls.push({ url: String(url), auth: init?.headers?.authorization, signal: !!init?.signal })
@@ -80,7 +82,7 @@ test("tool 签到：位置参数契约与 src/checkin.mjs 对齐（fetchImpl, jw
     return json({ code: 0, data: { amount: 1.5 } })
   }
   const auth = { type: "api", key: "sk-checkin-1", access: "jwt-checkin-1", expires: Date.now() + 600_000 }
-  const plugin = await OmniAIPlugin({ getAuth: async () => auth }, { fetch: fetchImpl })
+  const plugin = await OmniAIPlugin({ getAuth: async () => auth }, { fetch: fetchImpl, checkinDirectory: directory })
 
   const abort = new AbortController()
   const status = await plugin.tool.omniai_checkin_status.execute({}, { abort: abort.signal })
@@ -91,8 +93,10 @@ test("tool 签到：位置参数契约与 src/checkin.mjs 对齐（fetchImpl, jw
 
   const claim = await plugin.tool.omniai_checkin.execute({}, { abort: abort.signal })
   assert.equal(claim.ok, true)
-  assert.equal(calls[1].url, "https://sub.omniai.cc/api/checkin")
-  assert.equal(calls[1].signal, true)
+  assert.equal(calls[1].url, "https://sub.omniai.cc/api/checkin/status", "共享核心必须先确认待领取状态")
+  assert.equal(calls[2].url, "https://sub.omniai.cc/api/checkin")
+  assert.equal(calls[2].signal, true)
+  assert.equal(calls.length, 3)
 })
 
 test("tool 签到：ctx.abort 取消后不再打上游（取消绝不伪装成已签到）", async () => {

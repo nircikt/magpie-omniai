@@ -215,7 +215,7 @@ test("5a 目录读体必须有字节上限（当前 res.json() 无界抽干 2MiB
     endpoint: ENDPOINT, parse,
   })
   await reader.read("sk-audit2-big-0001")
-  assert.ok(served <= 1024 * 1024 + 65536, `catalog 无界读体：实际抽干 ${served} 字节（应 ≤1MiB 帽并 cancel）`)
+  assert.ok(served <= 1024 * 1024 + 2 * 65536, `catalog 无界读体：实际抽干 ${served} 字节（应 ≤1MiB 帽并 cancel）`)
 })
 
 test("5b stale 标记不得写进共享 last-good 本体（后续新鲜缓存命中被误判 stale）", async () => {

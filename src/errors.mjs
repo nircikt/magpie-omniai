@@ -178,29 +178,48 @@ export async function readErrorBody(res, {
   let size = 0
   let timer = null
   let armed = false
+  let timedOut = false
   const arm = () => {
     if (armed) return
     armed = true
-    timer = setTimeout(() => reader.cancel().catch(() => {}), ms)
+    timedOut = false
+    timer = setTimeout(() => {
+      timedOut = true
+      reader.cancel().catch(() => {})
+    }, ms)
     timer.unref?.()
   }
   try {
     while (true) {
       arm()
       const { value, done } = await reader.read()
+      const readTimedOut = timedOut
       if (timer) { clearTimeout(timer); timer = null; armed = false }
+      if (readTimedOut) {
+        await reader.cancel().catch(() => {})
+        return { text: Buffer.concat(chunks, size).toString("utf8"), truncated: true }
+      }
       if (done) break
       if (!value?.byteLength) continue
+      const prev = size
       size += value.byteLength
       if (size > cap) {
+        // 超帽：用当前块真实字节填满 cap（单块超帽不清空、跨块不 NUL 填充）。
+        chunks.push(value.subarray(0, cap - prev))
         await reader.cancel().catch(() => {})
         return { text: Buffer.concat(chunks, cap).toString("utf8"), truncated: true }
       }
       chunks.push(value)
-      // 到达上限立即 cancel，不再 pull 下一块：否则抽干量 = cap + 一整块（目录 2MiB 实证）。
-      if (size >= cap) {
+      // 恰好达到上限需一次有时限的 EOF 探测；仅保存 cap 字节，不聚合探测块。
+      if (size === cap) {
+        // 恰帽多读一次判 EOF：完整体恰好等于帽不得误判 truncated（恰 1MiB 合法目录实证）。
+        arm()
+        const nxt = await reader.read()
+        const probeTimedOut = timedOut
+        if (timer) { clearTimeout(timer); timer = null; armed = false }
         await reader.cancel().catch(() => {})
-        return { text: Buffer.concat(chunks, size).toString("utf8"), truncated: true }
+        // 超时 cancel 会让 read() 以 done:true 收尾：这不是真 EOF，仍标 truncated。
+        return { text: Buffer.concat(chunks, cap).toString("utf8"), truncated: probeTimedOut || !nxt.done }
       }
     }
     return { text: Buffer.concat(chunks, size).toString("utf8"), truncated: false }

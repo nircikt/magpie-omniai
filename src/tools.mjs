@@ -177,7 +177,7 @@ function scrubKnown(value, secrets) {
   return value
 }
 
-export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {} }) {
+export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {}, claimDirectory, onCheckin } = {}) {
   const mutated = async (kind, account) => {
     try { await onMutation({ kind, account }) } catch { return { stage: "cache", code: "mutation_callback_failed", message: "操作已成功，额度缓存刷新失败" } }
     return null
@@ -262,6 +262,15 @@ export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {}
       needConfirm: false,
       async execute(args = {}, ctx = {}) {
         const { jwt, auth } = await requireJwt(getAuth, ctx, args)
+        throwIfAborted(ctx, args)
+        // 插件装配注入的回调把工具接到 host/scheduler 同一巡检核心（共享 state/锁/凭据镜像）。
+        // 取消只让调用方抛 AbortError；共享核心继续落盘并由 hook 的 tickP.then 失效额度缓存。
+        // standalone createTools 未注入时保持原直连协议，不动既有单元测试。
+        if (typeof onCheckin === "function") {
+          const out = await onCheckin(auth, signalOf(ctx, args))
+          const ok = ["claimed", "done"].includes(out?.outcome) && out?.ok !== false && out?.success !== false && !out?.error
+          return compact({ ok, result: out })
+        }
         const mod = await checkinModule()
         const fn = pickExport(mod, ["claimCheckin", "checkin", "doCheckin"])
         if (!fn) throw Object.assign(new Error("签到模块缺少 claimCheckin 导出"), { code: "checkin_unavailable" })
@@ -298,7 +307,9 @@ export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {}
         // AO1：非幂等写在调上游之前落盘独占 claim；pending/success/损坏一律阻止重提，
         // 跨重载/跨进程同码只发一次 POST；claim 写失败零上游执行。
         // 身份用解析后的稳定账号键（uid 优先）：args.account 别名/省略不得分裂出多份 claim。
-        const claim = acquireClaim(ctx?.directory, accountKeyOf(auth), code)
+        // claim 根用插件稳定目录（claimDirectory），不随每次调用的 ctx.directory（项目工作目录）变化，
+        // 否则同账号同码在不同工作目录各落一份 claim → 跨目录双 POST（第三轮 BUG-7）。
+        const claim = acquireClaim(claimDirectory ?? ctx?.directory, accountKeyOf(auth), code)
         if (!claim.ok) {
           if (claim.reason === "already_redeemed") return { ok: false, do_not_retry: true, submitted: false, message: "该卡密已兑换成功，请勿重复提交" }
           if (claim.reason === "claim_io") throw Object.assign(new Error("兑换前置记录写入失败，未提交兑换；请稍后重试"), { code: "claim_write_failed" })
@@ -306,30 +317,35 @@ export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {}
         }
         const redeemArgs = { ...args, deadline }
         let data
-        // sent 标记区分「确定未发出」与「已派发后取消」：后者结果未知，claim 必须保留。
+        // sent 仅在 fetchImpl 成功返回（派发已启动）后置 true：同步抛 = 确定未派发，可释放；
+        // 返回 Promise/Response 后的取消/失败 = 已派发，结果未知须保留 claim。
         let sent = false
-        const trackedFetch = (...a) => { sent = true; return fetchImpl(...a) }
+        const trackedFetch = (...a) => { const r = fetchImpl(...a); sent = true; return r }
         try {
           throwIfAborted(boundedCtx, redeemArgs)
           data = await siteWrite(trackedFetch, "POST", "/redeem", jwt, { code }, ctx, redeemArgs)
         } catch (error) {
-          // 确定未发出（派发前取消）→ 释放 claim 可重试；确定被拒（4xx 非 408）→ 释放；
-          // 已派发后取消与其余（5xx/408/超时/坏响应）结果未知 → 保留 claim，永久阻止同码重提。
+          // 确定未派发（fetchImpl 同步抛 / 派发前取消）→ 释放 claim 可重试，原样抛出。
+          if (!sent) {
+            settleClaim(claim.path, "failed_definite")
+            throw error
+          }
+          // 已派发后取消：结果未知，保留 claim，永久阻止同码重提。
           if (error?.name === "AbortError" || error?.code === "cancelled") {
-            if (!sent) {
-              settleClaim(claim.path, "failed_definite")
-              throw error
-            }
             return { ok: false, ambiguous: true, do_not_retry: true, message: "兑换请求已发出但被取消，结果未知；请调用 omniai_redeem_history 查询记录，勿直接重复提交" }
           }
-          if (error instanceof SiteError && error.status < 500 && error.status !== 408) {
-            settleClaim(claim.path, "failed_definite")
-            throw new SiteError(error.status, "redeem_failed", "兑换未成功，请检查兑换记录与账号状态")
+          // 终局失败必须是明确的 4xx（非 408）；HTTP 200 信封无明确失败类别（status 200）不得判终局。
+          if (error instanceof SiteError && error.status >= 400 && error.status < 500 && error.status !== 408) {
+            const released = settleClaim(claim.path, "failed_definite")
+            if (released) throw new SiteError(error.status, "redeem_failed", "兑换未成功，请检查兑换记录与账号状态")
+            return { ok: false, ambiguous: true, do_not_retry: true, message: "兑换未成功，但本地防重记录释放失败（结果未知）；请先调用 omniai_redeem_history 查询，勿重复提交" }
           }
           return { ok: false, ambiguous: true, do_not_retry: true, message: "兑换提交结果未知；请调用 omniai_redeem_history 查询记录，勿直接重复提交" }
         }
-        settleClaim(claim.path, "success")
+        // 上游成功本身真实：落盘失败不改业务成功，但须如实 degraded + 禁止重提（claim 仍 pending）。
+        const settled = settleClaim(claim.path, "success")
         const errors = []
+        if (!settled) errors.push({ stage: "claim", code: "claim_settle_failed", message: "兑换已成功，但本地防重记录写入失败；请勿重复提交" })
         const cacheError = await mutated("redeem", args.account)
         if (cacheError) errors.push(cacheError)
         const out = { ok: true, result: redeemRecord(data) }
@@ -343,6 +359,7 @@ export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {}
           }
         } catch { errors.push({ stage: "auth/me", code: "refresh_failed", message: "兑换已成功，最新余额与并发暂未读取；请稍后查询" }) }
         if (errors.length) Object.assign(out, { degraded: true, errors })
+        if (!settled) out.do_not_retry = true
         return scrubKnown(out, [code, jwt, tokenOf(auth), auth?.refresh])
       },
     },
@@ -364,9 +381,13 @@ export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {}
         }
         const valid = Array.isArray(data) || ["items", "list", "data", "records", "rows"].some((k) => Array.isArray(data?.[k]))
         if (!valid) return { ok: false, degraded: true, errors: [{ stage: "history", code: "invalid_shape", message: "兑换记录响应格式异常" }] }
-        const rows = listOf(data).slice(0, pageSize).map(redeemRecord)
+        const raw = listOf(data).slice(0, pageSize)
+        const rows = raw.map(redeemRecord).filter((r) => Object.keys(r).length > 0)
+        const dropped = raw.length - rows.length
         const total = Number.isSafeInteger(data?.total) && data.total >= 0 ? data.total : undefined
-        return scrubKnown({ ok: true, page, page_size: pageSize, count: rows.length, history: rows, ...(total === undefined ? {} : { total }) }, [jwt, tokenOf(auth), auth?.refresh])
+        const out = { ok: true, page, page_size: pageSize, count: rows.length, history: rows, ...(total === undefined ? {} : { total }) }
+        if (dropped > 0) Object.assign(out, { degraded: true, errors: [{ stage: "history", code: "malformed_rows", message: `${dropped} 条兑换记录格式异常已跳过` }] })
+        return scrubKnown(out, [jwt, tokenOf(auth), auth?.refresh])
       },
     },
     omniai_key_list: {
