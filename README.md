@@ -2,9 +2,9 @@
 
 把 [sub.omniai.cc](https://sub.omniai.cc)（**Sub2API** 网关，站点版本 0.2.18）接进 magpie 的 provider 插件：用站点签发的 API Key 反代 `https://sub.omniai.cc/v1`，并补齐额度、自动签到、同包工具、模型目录与流式协议的完整契约。
 
-当前版本 **0.3.7**。
+当前版本 **0.3.8**。
 
-## 0.3.7 的能力与限制一览
+## 0.3.8 的能力与限制一览
 
 | 能力 | 0.2.0 的实际情况 | 限制 |
 |---|---|---|
@@ -14,7 +14,7 @@
 | 自动签到 | 支持，走 magpie 原生 `auth.checkin` 钩子（`GET /api/checkin/status`、`POST /api/checkin`） | **需要站点账号登录**；纯 Key 登录按契约返回 `ineligible`（不是失败、不清登录态） |
 | 同包 tools | 支持，工具声明在同一个包（`tool` 钩子），不另建插件 | 工具只读站点已有的账号态数据；写操作要确认，歧义时返回 `ambiguous` |
 | 站点活动覆盖 | 活动、公告、Key 列表、积分/额度这类站点页信息做成只读工具 + 额度窗口 | 站点关闭的页（如模型广场 `model_plaza_enabled=false`）不造数据 |
-| provider 面板（0.3.5） | OmniAI provider 卡片上「每日签到与兑换」入口：签到日历、今日金额/连续天数/本月统计、领取、卡密兑换与兑换历史 | 仅支持站点账号登录（纯 Key 无签到/兑换身份）；回环服务只做传输壳，业务仍走同包工具；`uiPort` 可改默认端口 3500，`ui:false` 可关闭 |
+| provider 面板（0.3.5） | OmniAI provider 卡片上「每日签到与兑换」入口：签到日历、今日金额/连续天数/本月统计、领取、兑换码兑换与兑换历史 | 仅支持站点账号登录（纯 Key 无签到/兑换身份）；回环服务只做传输壳，业务仍走同包工具；`uiPort` 可改默认端口 3500，`ui:false` 可关闭 |
 | 流式 | 行状态机同时认 **CRLF / CR / LF**，错误帧走错误通道，不阻塞首字 | 站点事件是 Responses 风格（`response.created` / `response.output_text.delta` / `response.completed`） |
 | 模型目录 | `GET /v1/models` 动态拉取，按 Key 隔离缓存，失败保留 **last-good** 目录 | 未登录 0 个模型（站点不提供匿名目录），插件不编造 id；网关不给上下文长度，插件不伪造 `limit.context` |
 
@@ -109,11 +109,11 @@ magpie plugin options magpie-omniai '{"autoCheckin":true}'
 | `omniai_points_summary` | 只读 | 推荐/积分汇总（`/api/referrals/summary`） |
 | `omniai_key_list` | 只读 | 站点账号的 Key 列表（状态/分组/额度；不输出完整明文） |
 | `omniai_key_update` | 写 | 改 Key 名称/分组（需确认） |
-| `omniai_redeem` | 写 | 兑换卡密（`confirm:true`，只 POST 一次） |
+| `omniai_redeem` | 写 | 兑换兑换码（`confirm:true`，只 POST 一次） |
 | `omniai_redeem_history` | 只读 | 兑换记录分页，用于核对歧义提交是否已入账 |
 
 - 写操作带 `needConfirm`，兑换还要求参数 `confirm:true`；目标不唯一时返回 `ambiguous`，绝不猜。
-- 卡密原样保留大小写，只提交一次。超时/断连表示**结果未知**，不自动重发 POST；用 `omniai_redeem_history` 核对是否已入账。成功后重新读取最新余额与并发数；补充读取失败用 `degraded` 如实说明，不撤销已成功的兑换。
+- 兑换码原样保留大小写，只提交一次。超时/断连表示**结果未知**，不自动重发 POST；用 `omniai_redeem_history` 核对是否已入账。成功后重新读取最新余额与并发数；补充读取失败用 `degraded` 如实说明，不撤销已成功的兑换。
 - 宿主注册的完整名前缀为 `magpie-omniai_`（实测），例如 `magpie-omniai_omniai_redeem_history`；源码仍声明短名。
 - 纯 Key 登录时，依赖 JWT 的工具返回 `need_sign_in`，签到钩子返回 `ineligible`；`omniai_usage` / `omniai_models` 纯 Key 也能用。
 - 站点关闭的功能（模型广场等）不提供工具，也不返回假数据。

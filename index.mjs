@@ -671,7 +671,7 @@ export const OmniAIPlugin = async (input, options) => {
     stopAutoCheckin(checkinScope)
     stopAutoCheckinForDirectory(options?.checkinDirectory || input?.directory)
   }
-  // provider 卡片面板（magpie.panels）：签到日历/领取 + 卡密兑换。
+  // provider 卡片面板（magpie.panels）：签到日历/领取 + 兑换码兑换。
   // 回环服务只做传输壳，业务全部走同包工具（凭据、防重 claim、脱敏、取消语义都在工具层）。
   let panel = null
   let panelError = ""

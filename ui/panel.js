@@ -26,7 +26,7 @@
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("uiPort 必须是 1–65535 整数")
     const base = `http://localhost:${port}/`
     const go = (query) => {
-      for (const id of ["entry-checkin", "open"]) document.getElementById(id).disabled = true
+      for (const id of ["entry-redeem", "entry-checkin", "open"]) document.getElementById(id).disabled = true
       code.disabled = true
       parent.postMessage({ magpie: 1, method: "size", params: { height: 620 } }, "*")
       location.replace(base + query)
@@ -38,12 +38,16 @@
       if (!value) { go("?view=redeem"); return }
       go("?view=redeem&code=" + encodeURIComponent(value))
     }
+    const syncRedeem = () => { document.getElementById("entry-redeem").disabled = !code.value.trim() }
     code.disabled = false
+    code.oninput = syncRedeem
     code.onkeydown = (event) => { if (event.key === "Enter") { event.preventDefault(); redeem() } }
+    document.getElementById("entry-redeem").onclick = redeem
     document.getElementById("entry-checkin").disabled = false
     document.getElementById("entry-checkin").onclick = () => go("?view=checkin")
     document.getElementById("open").disabled = false
     document.getElementById("open").onclick = () => go("")
+    syncRedeem()
     fit()
   } catch (error) { status.textContent = String(error?.message || error); fit() }
 })()

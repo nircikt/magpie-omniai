@@ -335,7 +335,7 @@ export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {}
       },
     },
     omniai_redeem: {
-      description: "兑换 OmniAI 卡密（写操作，需要确认）",
+      description: "兑换 OmniAI 兑换码（写操作，需要确认）",
       args: schema({ code: { type: "string", minLength: 1, maxLength: 200 }, confirm: { type: "boolean", description: "只有严格 true 才会提交兑换；结果未知时先查兑换记录" } }, ["code"]),
       needConfirm: true,
       async execute(args = {}, ctx = {}) {
@@ -365,9 +365,9 @@ export function createTools({ fetchImpl, getAuth, catalog, onMutation = () => {}
           return all
         }
         if (!claim.ok) {
-          if (claim.reason === "already_redeemed") return { ok: false, do_not_retry: true, submitted: false, message: "该卡密已兑换成功，请勿重复提交" }
+          if (claim.reason === "already_redeemed") return { ok: false, do_not_retry: true, submitted: false, message: "该兑换码已兑换成功，请勿重复提交" }
           if (claim.reason === "claim_io") throw Object.assign(new Error("兑换前置记录写入失败，未提交兑换；请稍后重试"), { code: "claim_write_failed" })
-          return { ok: false, ambiguous: true, do_not_retry: true, submitted: false, message: "该卡密存在未决兑换记录（结果未知）；请先调用 omniai_redeem_history 查询，勿重复提交" }
+          return { ok: false, ambiguous: true, do_not_retry: true, submitted: false, message: "该兑换码存在未决兑换记录（结果未知）；请先调用 omniai_redeem_history 查询，勿重复提交" }
         }
         const redeemArgs = { ...args, deadline }
         let data

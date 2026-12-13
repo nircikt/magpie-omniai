@@ -191,9 +191,16 @@ function page(token) {
 <li>漏签后，下次从基础额度重新开始</li>
 <li>每月 1 日重置，从基础额度开始</li>
 </ul>
-<p id="redeem-head" class="section-head">兑换卡密</p>
-<label>卡密<input id="code" type="password" autocomplete="off" spellcheck="false" maxlength="${MAX_CODE}" placeholder="粘贴站点卡密（不是 sk- API key）"></label>
+<p id="redeem-head" class="section-head">兑换码</p>
+<label>兑换码<input id="code" type="password" autocomplete="off" spellcheck="false" maxlength="${MAX_CODE}" placeholder="请输入兑换码（不是 sk- API key）"></label>
+<p class="note">兑换码区分大小写</p>
 <div class="bar"><button id="redeem" type="button" disabled>确认兑换</button><button id="history-btn" type="button" disabled>兑换历史</button></div>
+<ul class="rules" id="redeem-rules">
+<li>每个兑换码只能使用一次</li>
+<li>兑换码可以增加余额、并发数或试用权限</li>
+<li>如有兑换问题，请联系客服</li>
+<li>余额和并发数即时更新</li>
+</ul>
 <p id="status" role="status" aria-live="polite"></p>
 <div id="history" role="status" aria-live="polite"></div>
 <p class="note footnote">签到与兑换复用插件登录态 · 兑换成功后会通知宿主刷新额度卡片 · 结果待核实时请先查兑换历史，不要重复提交</p>
@@ -340,7 +347,7 @@ if(path==='api/redeem')$('code').value='';
 await loadStatus();
 }else{
 if(r.ambiguous||r.do_not_retry){uncertain.add(a);if(path==='api/redeem')$('code').value=''}
-if(r.needConfirm){$('status').textContent='请核对卡密与目标账号后，再点一次「确认兑换」。'}
+if(r.needConfirm){$('status').textContent='请核对兑换码与目标账号后，再点一次「确认兑换」。'}
 else{$('status').textContent=(r.message||'未完成')+(r.ambiguous?'\\n结果待核实：请先点「兑换历史」，不要重复提交。':'')}
 }
 }catch(e){
@@ -471,8 +478,8 @@ export async function startCheckinPanel({ port = 3500, tools, listAccounts, stor
           return reply(200, publicHistory(result), cors)
         }
         if (path === "/api/redeem") {
-          if (args.confirm !== true) return reply(200, { success: false, needConfirm: true, submitted: false, message: "请核对卡密与目标账号后，点击「确认兑换」。" }, cors)
-          if (typeof args.code !== "string" || !args.code.trim() || args.code.trim().length > MAX_CODE) return reply(400, { message: "卡密必须是 1–" + MAX_CODE + " 字符的字符串", submitted: false }, cors)
+          if (args.confirm !== true) return reply(200, { success: false, needConfirm: true, submitted: false, message: "请核对兑换码与目标账号后，点击「确认兑换」。" }, cors)
+          if (typeof args.code !== "string" || !args.code.trim() || args.code.trim().length > MAX_CODE) return reply(400, { message: "兑换码必须是 1–" + MAX_CODE + " 字符的字符串", submitted: false }, cors)
         }
         // One in-flight write per account: the gate sits before any claim/upstream work.
         if (pending.has(account)) return reply(409, { message: "该账号正在处理，请等待当前结果" }, cors)
