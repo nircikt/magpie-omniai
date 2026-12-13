@@ -3,11 +3,12 @@
 // A provider panel hello carries no service address in magpie 0.1.5560; a user
 // click navigates THIS iframe to the loopback service. Wails blocks 127.0.0.1
 // navigation, so the target host is localhost. No auto-navigation, no auto-claim:
-// the entries only carry a ?view= hint; the service page still asks for an
-// account and an explicit confirmation before any write.
+// the entries only carry a ?view= hint, and a pasted code rides along only to the
+// redeem view, where the service page clears it from the URL and still asks for
+// an explicit confirmation before any POST.
 (async () => {
   const status = document.getElementById("status")
-  const entries = [["entry-checkin", "?view=checkin"], ["entry-redeem", "?view=redeem"], ["open", ""]]
+  const code = document.getElementById("code")
   const fit = () => {
     try {
       const h = Math.ceil(document.body.getBoundingClientRect().height)
@@ -23,16 +24,26 @@
     const raw = options?.uiPort
     const port = raw === undefined || raw === null || raw === "" ? 3500 : (typeof raw === "number" || (typeof raw === "string" && /^\d+$/.test(raw)) ? Number(raw) : NaN)
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("uiPort 必须是 1–65535 整数")
-    for (const [id, query] of entries) {
-      const button = document.getElementById(id)
-      button.disabled = false
-      button.onclick = () => {
-        if (button.disabled) return
-        for (const [other] of entries) document.getElementById(other).disabled = true
-        parent.postMessage({ magpie: 1, method: "size", params: { height: 620 } }, "*")
-        location.replace(`http://localhost:${port}/${query}`)
-      }
+    const base = `http://localhost:${port}/`
+    const go = (query) => {
+      for (const id of ["entry-checkin", "open"]) document.getElementById(id).disabled = true
+      code.disabled = true
+      parent.postMessage({ magpie: 1, method: "size", params: { height: 620 } }, "*")
+      location.replace(base + query)
     }
+    // A pasted code goes straight to the redeem view; the code is not kept here and
+    // the service page strips it from the address bar once it fills the field.
+    const redeem = () => {
+      const value = code.value.trim()
+      if (!value) { go("?view=redeem"); return }
+      go("?view=redeem&code=" + encodeURIComponent(value))
+    }
+    code.disabled = false
+    code.onkeydown = (event) => { if (event.key === "Enter") { event.preventDefault(); redeem() } }
+    document.getElementById("entry-checkin").disabled = false
+    document.getElementById("entry-checkin").onclick = () => go("?view=checkin")
+    document.getElementById("open").disabled = false
+    document.getElementById("open").onclick = () => go("")
     fit()
   } catch (error) { status.textContent = String(error?.message || error); fit() }
 })()

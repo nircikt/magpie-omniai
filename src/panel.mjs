@@ -203,6 +203,13 @@ var $=function(id){return document.getElementById(id)};
 var busy=false,ready=false,current=null,gen=0,netRetry=false;
 var uncertain=new Set();
 var VIEW=(function(){var m=/[?&]view=(checkin|redeem)(?:&|$)/.exec(location.search||'');return m?m[1]:''})();
+// A code pasted in the provider card arrives as ?code=…; fill the field, then drop
+// it from the address bar so it does not linger in history. Never auto-submits.
+var PRESET=(function(){var m=/[?&]code=([^&]*)/.exec(location.search||'');if(!m)return '';try{return decodeURIComponent(m[1]).trim()}catch(e){return ''}})();
+if(PRESET){
+$('code').value=PRESET;
+try{history.replaceState(null,'',location.pathname+(VIEW?'?view='+VIEW:''))}catch(e){}
+}
 var viewFocused=false;
 function applyView(){
 if(!VIEW||viewFocused)return;
@@ -366,6 +373,7 @@ $('account').onchange=function(){if(!busy){current=null;$('history').textContent
 $('code').oninput=controls;
 $('reload').onclick=function(){if(!busy)location.reload()};
 load();
+if(PRESET)setTimeout(function(){if($('code').value)$('code').focus()},60);
 if(VIEW){var hh=$(VIEW==='redeem'?'redeem-head':'checkin-head');if(hh&&typeof hh.scrollIntoView==='function')hh.scrollIntoView({block:'start'})}
 </script></body></html>`
 }

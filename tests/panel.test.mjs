@@ -219,7 +219,15 @@ test("页面：入口壳与回环页都带签到/兑换元素，CSP 允许回环
     for (const id of ["checkin", "redeem", "cal", "history", "account"]) assert.ok(html.includes(`id="${id}"`), "缺少元素 " + id)
     assert.match(html, /每日签到/)
     assert.match(html, /兑换卡密/)
+    // 卡片里粘贴的卡密只经 ?code= 进兑换视图，页面填入后必须从地址栏清掉，且不自动提交
+    assert.match(html, /var PRESET=/)
+    assert.match(html, /history\.replaceState/)
   } finally { await panel.close() }
+  // 桥接壳：卡密只随导航进 redeem 视图，编码后拼接，不落地存储
+  const shell = readFileSync(new URL("../ui/panel.js", import.meta.url), "utf8")
+  assert.match(shell, /view=redeem&code=/)
+  assert.match(shell, /encodeURIComponent/)
+  assert.ok(!/localStorage|sessionStorage/.test(shell), "壳不应落地卡密")
 })
 
 test("面板缺少必需工具时启动即失败（契约闸）", async () => {
