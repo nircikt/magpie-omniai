@@ -1,6 +1,6 @@
 {
   "name": "magpie-omniai",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "OmniAI (Sub2API) provider for magpie — reverse proxy for https://sub.omniai.cc/v1",
   "type": "module",
   "main": "./index.mjs",
@@ -13,6 +13,7 @@
   "files": [
     "index.mjs",
     "src",
+    "ui",
     "package.json",
     "README.md",
     "CHANGELOG.md"
@@ -24,6 +25,9 @@
   "magpie": {
     "name": "OmniAI",
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMjgiIGhlaWdodD0iMTI4IiB2aWV3Qm94PSIwIDAgMTI4IDEyOCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMGVhNWU5Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjNmQyOGQ5Ii8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjEyOCIgaGVpZ2h0PSIxMjgiIHJ4PSIyOCIgZmlsbD0idXJsKCNnKSIvPjx0ZXh0IHg9IjY0IiB5PSI4MiIgZm9udC1mYW1pbHk9IlNlZ29lIFVJLCBBcmlhbCwgc2Fucy1zZXJpZiIgZm9udC1zaXplPSI1MiIgZm9udC13ZWlnaHQ9IjcwMCIgdGV4dC1hbmNob3I9Im1pZGRsZSIgZmlsbD0iI2ZmZmZmZiI+T0E8L3RleHQ+PC9zdmc+",
+    "panels": [
+      { "slot": "provider", "file": "./ui/panel.html", "title": "每日签到与兑换" }
+    ],
     "providers": {
       "omniai": {
         "id": "omniai",

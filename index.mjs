@@ -30,6 +30,7 @@ import { startAutoCheckin, stopAutoCheckin, stopAutoCheckinForDirectory, createC
 import { refreshTokenOf, mergeRefreshedAuth } from "./src/session.mjs"
 import { createSessionManager } from "./src/session-manager.mjs"
 import { createSessionStore } from "./src/session-store.mjs"
+import { startCheckinPanel } from "./src/panel.mjs"
 
 const VERSION = createRequire(import.meta.url)("./package.json").version
 const UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 magpie-omniai/${VERSION}`
@@ -290,6 +291,27 @@ export const OmniAIPlugin = async (input, options) => {
       throw new SiteError(502, "login_failed", redact(`登录失败：${error?.message ?? error}`))
     }
   }
+
+  // 同包工具表：面板服务与 tool 钩子共用同一份实例（同一套凭据/防重/脱敏）。
+  const tools = createTools({
+    fetchImpl,
+    // claim 根固定为插件稳定目录，与工具调用的项目工作目录（ctx.directory）解耦，防跨目录双花。
+    claimDirectory: options?.sessionDirectory || options?.checkinDirectory || input?.directory,
+    getAuth: async (account, ctx) => {
+      const auth = await getStoredAuth(account)
+      if (!auth) return null
+      try { return await ensureSession(auth, { signal: ctx?.abort, scope: account || accountScope() || PROVIDER }) }
+      catch (error) {
+        if (error?.code === "account_ambiguous" || isAbort(error, ctx?.abort)) throw error
+        return auth // Site-session failure never disables the independent chat/API key.
+      }
+    },
+    onMutation: invalidateUsage,
+    // 真实插件工具与 host hook / 内部 scheduler 共用同一巡检核心（共享 state/锁/凭据镜像）；
+    // 这里只传延迟回调，不在工厂初始化时调用 plugin，避免 TDZ/初始化次序问题。
+    onCheckin: (auth, signal) => plugin.auth.checkin(() => auth, {}, { signal }),
+    catalog,
+  })
 
   const plugin = {
     config: async (cfg) => {
@@ -612,25 +634,7 @@ export const OmniAIPlugin = async (input, options) => {
     // 同包工具钩子：不建独立包；execute 复用登录态，ctx.abort 透传
     // 凭据来源：注入 getAuth（测试/兼容）→ plugin-auth.json 只读兜底（按宿主槽位精确选账号）；
     // 宿主 client.auth.get 实测是 {data:undefined} stub，不可用
-    tool: createTools({
-      fetchImpl,
-      // claim 根固定为插件稳定目录，与工具调用的项目工作目录（ctx.directory）解耦，防跨目录双花。
-      claimDirectory: options?.sessionDirectory || options?.checkinDirectory || input?.directory,
-      getAuth: async (account, ctx) => {
-        const auth = await getStoredAuth(account)
-        if (!auth) return null
-        try { return await ensureSession(auth, { signal: ctx?.abort, scope: account || accountScope() || PROVIDER }) }
-        catch (error) {
-          if (error?.code === "account_ambiguous" || isAbort(error, ctx?.abort)) throw error
-          return auth // Site-session failure never disables the independent chat/API key.
-        }
-      },
-      onMutation: invalidateUsage,
-      // 真实插件工具与 host hook / 内部 scheduler 共用同一巡检核心（共享 state/锁/凭据镜像）；
-      // 这里只传延迟回调，不在工厂初始化时调用 plugin，避免 TDZ/初始化次序问题。
-      onCheckin: (auth, signal) => plugin.auth.checkin(() => auth, {}, { signal }),
-      catalog,
-    }),
+    tool: tools,
 
     _internal: {
       PROVIDER, BASE, SITE, VERSION,
@@ -666,6 +670,29 @@ export const OmniAIPlugin = async (input, options) => {
     // 用户改过 checkinAccount 后旧槽位的循环仍在跑（第四轮 L2，实测 alive_after_disable=["omniai#slotA"]）。
     stopAutoCheckin(checkinScope)
     stopAutoCheckinForDirectory(options?.checkinDirectory || input?.directory)
+  }
+  // provider 卡片面板（magpie.panels）：签到日历/领取 + 卡密兑换。
+  // 回环服务只做传输壳，业务全部走同包工具（凭据、防重 claim、脱敏、取消语义都在工具层）。
+  let panel = null
+  let panelError = ""
+  if (options?.ui !== false && input?.directory) {
+    try {
+      panel = await startCheckinPanel({
+        port: options?.uiPort ?? 3500,
+        tools,
+        storeDir: input?.directory,
+        listAccounts: async () => recordsOf(readStore(storePath(input?.directory))).map((r) => ({
+          id: r.key,
+          label: r.key.includes("#") ? "账号 " + r.key.slice(r.key.indexOf("#") + 1) : "OmniAI 账号",
+        })),
+        version: VERSION,
+        gatewayPort: options?.gatewayPort ?? 3425,
+      })
+      plugin._internal.panel = panel
+    } catch {
+      panelError = "签到与兑换面板暂不可用，可继续使用同包工具"
+      plugin._internal.panelError = panelError
+    }
   }
   return plugin
 }
