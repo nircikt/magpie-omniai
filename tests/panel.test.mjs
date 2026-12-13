@@ -230,6 +230,12 @@ test("页面：入口壳与回环页都带签到/兑换元素，CSP 允许回环
     // 兑换码不再重复出现「标题 + 标签」两遍：section-head 之后直接是输入框（带 aria-label）
     assert.match(html, /aria-label="兑换码"/)
     assert.ok(!/<label>兑换码<input/.test(html), "不应再有重复的可见标签")
+    // 面板展开后必须能收起：顶部有「收起」，用 history.back() 回入口壳，并把高度先缩回一行
+    assert.match(html, /id="collapse"/)
+    assert.match(html, /history\.length>1/)
+    assert.match(html, /history\.back\(\)/)
+    assert.match(html, /params:\{height:34\}/)
+    assert.match(html, /id="top">/, "顶部工具栏不能默认隐藏，否则收起按钮不可达")
   } finally { await panel.close() }
   // 桥接壳：兑换码只随导航进 redeem 视图，编码后拼接，不落地存储；必须有显式「兑换」按钮
   const shell = readFileSync(new URL("../ui/panel.js", import.meta.url), "utf8")

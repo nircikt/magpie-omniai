@@ -23,6 +23,7 @@ label{display:flex;flex-direction:column;gap:4px;margin:8px 0 0;font-size:12px;c
 label input{width:100%}
 .bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0;min-width:0}
 .bar>*{min-width:0}
+#collapse{margin-left:auto}
 .section-head{margin:16px 0 6px;font-size:12px;font-weight:600;letter-spacing:.04em;color:var(--muted)}
 .code-field{margin-top:8px;width:100%}
 .section-head.active{color:var(--text)}

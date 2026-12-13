@@ -32,11 +32,14 @@
     const port = raw === undefined || raw === null || raw === "" ? 3500 : (typeof raw === "number" || (typeof raw === "string" && /^\d+$/.test(raw)) ? Number(raw) : NaN)
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("uiPort 必须是 1–65535 整数")
     const base = `http://localhost:${port}/`
+    // Navigate with assign (not replace): the service page offers a 收起 button
+    // that calls history.back() to return to this entry shell, which then posts
+    // its own small height so the host card collapses again.
     const go = (query) => {
       for (const id of ["entry-redeem", "entry-checkin", "open"]) document.getElementById(id).disabled = true
       code.disabled = true
       parent.postMessage({ magpie: 1, method: "size", params: { height: 620 } }, "*")
-      location.replace(base + query)
+      location.assign(base + query)
     }
     // A pasted code goes straight to the redeem view; the code is not kept here and
     // the service page strips it from the address bar once it fills the field.

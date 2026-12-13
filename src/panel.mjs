@@ -173,7 +173,7 @@ async function bodyOf(req) {
 const PAGE_HEAD = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OmniAI 签到与兑换</title><style>${UI_STYLE}</style></head>`
 function page(token) {
   return `${PAGE_HEAD}<body>
-<div class="bar" id="top" hidden><select id="account" aria-label="账号"></select><button id="refresh" type="button">刷新状态</button><button id="reload" type="button">重新载入</button></div>
+<div class="bar" id="top"><select id="account" aria-label="账号"><option value="">加载中…</option></select><button id="refresh" type="button">刷新状态</button><button id="reload" type="button">重新载入</button><button id="collapse" type="button" class="ghost">收起</button></div>
 <p id="hint" class="note"></p>
 <p id="checkin-head" class="section-head">每日签到</p>
 <div id="hero" class="hero" hidden><div class="label">今日已领取</div><div class="amount" id="amount">—</div><div class="sub"><span class="badge" id="badge"></span><span id="reset"></span></div></div>
@@ -379,6 +379,12 @@ $('history-btn').onclick=lookupHistory;
 $('account').onchange=function(){if(!busy){current=null;$('history').textContent='';$('status').textContent='';loadStatus()}};
 $('code').oninput=controls;
 $('reload').onclick=function(){if(!busy)location.reload()};
+/* 收起：先让宿主把卡片高度缩回一行，再退回入口壳（壳会自己重新上报高度）。
+   直接从浏览器打开时没有可回退的历史，给出说明而不是静默无反应。 */
+$('collapse').onclick=function(){
+if(history.length>1){parent.postMessage({magpie:1,method:'size',params:{height:34}},'*');history.back();return}
+$('status').textContent='已经是最外层：从 OmniAI 卡片的「面板」进入后可一键收起。';
+};
 load();
 if(PRESET)setTimeout(function(){if($('code').value)$('code').focus()},60);
 if(VIEW){var hh=$(VIEW==='redeem'?'redeem-head':'checkin-head');if(hh&&typeof hh.scrollIntoView==='function')hh.scrollIntoView({block:'start'})}
