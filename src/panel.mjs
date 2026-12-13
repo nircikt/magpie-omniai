@@ -258,16 +258,24 @@ var init={method:body?'POST':'GET',headers:{'x-omniai-ui-token':TOKEN},credentia
 if(body){init.headers['content-type']='application/json';init.body=JSON.stringify(body)}
 var url=new URL(path,location.href);
 var retryable=RETRY_PATHS.indexOf(path)>=0;
+// 服务端不响应（持有 socket 却永不回包）时页面必须有出口：本地上限比服务端 deadline 略长，
+// 命中就明确报「读取超时」，而不是让「正在读取签到状态…」一直挂着。
+var ctl=new AbortController();init.signal=ctl.signal;
+var timedOut=false;
+var timer=setTimeout(function(){timedOut=true;ctl.abort()},15000);
 var r;
+try{
 for(var attempt=0;;attempt++){
 try{r=await fetch(url,init)}
 catch(e){
+if(timedOut)throw Object.assign(new Error('读取超时：面板服务没有响应，请点「重新载入」后重试。'),{timeout:true,network:true});
 if(!retryable||attempt>=2)throw Object.assign(new Error('网络中断：宿主可能刚重载，请点「重新载入」。'),{network:true,cause:e});
 await new Promise(function(res){setTimeout(res,250*(attempt+1))});continue;
 }
 if(retryable&&attempt<2&&(r.status===502||r.status===503||r.status===504)){await new Promise(function(res){setTimeout(res,250*(attempt+1))});continue}
 break;
 }
+}finally{clearTimeout(timer)}
 var out;try{out=await r.json()}catch(e){if(r.ok)throw e}
 if(!r.ok)throw Object.assign(new Error(out&&out.message||'请求失败'),{status:r.status,code:out&&out.code});
 return out;
@@ -425,6 +433,22 @@ export async function startCheckinPanel({ port = 3500, tools, listAccounts, stor
   // 读状态每次要打 2 轮上游（站点 RTT 实测 ~1s），页面一开一刷就是 4 次往返。
   // 20 秒内复用同一账号结果；「刷新状态」带 refresh:true 强制回源；签到/兑换成功后立即失效。
   const STATUS_TTL = 20_000
+  // 现场（2026-12-13 23:00）：两条到 3500 的连接停在 CLOSE_WAIT，页面永久停在
+  // 「正在读取签到状态…」。原因是 await 的共享任务永不 abort 也没有 deadline：
+  // 上游/账号锁慢一次，页面就再没有出口。页面等数据的上限与任务自身兜底分开设，
+  // 超时给 504（可诊断、可点「重新读取」），任务到点也 abort，不留下死任务。
+  const STATUS_DEADLINE_MS = 10_000
+  const STATUS_JOB_MS = 40_000
+  const TIMED_OUT = Symbol("timed-out")
+  const bounded = async (promise, ms) => {
+    let timer
+    try {
+      return await Promise.race([
+        Promise.resolve(promise),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(TIMED_OUT), ms) }),
+      ])
+    } finally { clearTimeout(timer) }
+  }
   const statusCache = new Map()
   const statusInflight = new Map()
   const load = async () => {
@@ -500,12 +524,20 @@ export async function startCheckinPanel({ port = 3500, tools, listAccounts, stor
           let job = fresh ? null : statusInflight.get(account)
           if (!job) {
             // 共享任务不绑请求的 abort：任一页面断开不应连累另一个在等同一条数据的请求。
-            const jobCtx = { directory, abort: new AbortController().signal }
+            // 但必须自带兜底超时，否则一个死任务会永久占着 inflight、把所有后续页面卡死。
+            const jobCtx = { directory, abort: AbortSignal.timeout(STATUS_JOB_MS) }
             job = (async () => tools.omniai_checkin_status.execute({ account }, jobCtx))().finally(() => { if (statusInflight.get(account) === job) statusInflight.delete(account) })
             if (!fresh) statusInflight.set(account, job)
           }
           let result
-          try { result = await job } catch (e) { const m = toolError(e); return reply(m.status, m.body, cors) }
+          try {
+            result = await bounded(job, STATUS_DEADLINE_MS)
+          } catch (e) { const m = toolError(e); return reply(m.status, m.body, cors) }
+          if (result === TIMED_OUT) {
+            // 撤掉挂起的任务条目：下一次请求要能重新取数，而不是继续排队等一个死任务。
+            if (statusInflight.get(account) === job) statusInflight.delete(account)
+            return reply(504, { message: "签到状态读取超时（上游或账号锁无响应），请点「重新读取」或稍后再试", timeout: true }, { ...cors, "cache-control": "no-store" })
+          }
           const body = publicStatus(result)
           statusCache.set(account, { at: Date.now(), body })
           return reply(200, body, { ...cors, "cache-control": "no-store" })
@@ -515,7 +547,10 @@ export async function startCheckinPanel({ port = 3500, tools, listAccounts, stor
           const size = args.page_size === undefined ? 20 : args.page_size
           if (!Number.isInteger(pageN) || pageN < 1 || pageN > 100000 || !Number.isInteger(size) || size < 1 || size > 50) return reply(400, { message: "分页参数不合法" }, cors)
           let result
-          try { result = await tools.omniai_redeem_history.execute({ account, page: pageN, page_size: size }, ctx) } catch (e) { const m = toolError(e); return reply(m.status, m.body, cors) }
+          try {
+            result = await bounded(tools.omniai_redeem_history.execute({ account, page: pageN, page_size: size }, ctx), STATUS_DEADLINE_MS)
+          } catch (e) { const m = toolError(e); return reply(m.status, m.body, cors) }
+          if (result === TIMED_OUT) return reply(504, { message: "兑换历史读取超时，请稍后重试", timeout: true }, { ...cors, "cache-control": "no-store" })
           return reply(200, publicHistory(result), cors)
         }
         if (path === "/api/redeem") {
