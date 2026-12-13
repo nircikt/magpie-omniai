@@ -173,6 +173,7 @@ async function bodyOf(req) {
 const PAGE_HEAD = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OmniAI 签到与兑换</title><style>${UI_STYLE}</style></head>`
 function page(token) {
   return `${PAGE_HEAD}<body>
+<div id="collapsed" hidden><span class="c-title">OmniAI 签到与兑换</span><span class="c-note">已收起</span><button id="expand" type="button">展开</button></div>
 <div class="bar" id="top"><select id="account" aria-label="账号"><option value="">加载中…</option></select><button id="refresh" type="button">刷新状态</button><button id="reload" type="button">重新载入</button><button id="collapse" type="button" class="ghost">收起</button></div>
 <p id="hint" class="note"></p>
 <p id="checkin-head" class="section-head">每日签到</p>
@@ -225,8 +226,17 @@ if(head&&head.classList&&typeof head.classList.add==='function')head.classList.a
 var target=VIEW==='redeem'?$('code'):$('checkin');
 if(target&&!target.disabled&&typeof target.focus==='function'){viewFocused=true;target.focus()}
 }
-var resize=function(){parent.postMessage({magpie:1,method:'size',params:{height:Math.min(620,Math.max(200,Math.ceil(document.body.getBoundingClientRect().height)))}},'*')};
-new ResizeObserver(resize).observe(document.body);resize();
+/* 高度上报：数据没到之前不上报（否则卡片先缩到 200 再涨回 620，看着就是抖一下），
+   合并到同一帧、高度没变就不发，避免「撑高 → 宿主改 iframe 高 → 再观测」的来回抖动。 */
+var lastSize=0,sizeQueued=false;
+var postSize=function(h){if(h===lastSize)return;lastSize=h;parent.postMessage({magpie:1,method:'size',params:{height:h}},'*')};
+var resize=function(){
+if(!ready&&!document.body.classList.contains('collapsed'))return;
+if(sizeQueued)return;
+sizeQueued=true;
+requestAnimationFrame(function(){sizeQueued=false;postSize(Math.min(620,Math.max(200,Math.ceil(document.body.getBoundingClientRect().height))))});
+};
+new ResizeObserver(resize).observe(document.body);
 var money=function(v){return typeof v==='number'&&Number.isFinite(v)?'$'+(Math.round(v*100)/100).toFixed(2).replace(/\\.00$/,''):'—'};
 var errorMessage=function(e){return e.status===403&&!e.code?'页面已更新，请点击「重新载入」后重新选择账号。':(e.message||'请求失败')};
 function controls(){
@@ -253,9 +263,9 @@ for(var attempt=0;;attempt++){
 try{r=await fetch(url,init)}
 catch(e){
 if(!retryable||attempt>=2)throw Object.assign(new Error('网络中断：宿主可能刚重载，请点「重新载入」。'),{network:true,cause:e});
-await new Promise(function(res){setTimeout(res,400*(attempt+1))});continue;
+await new Promise(function(res){setTimeout(res,250*(attempt+1))});continue;
 }
-if(retryable&&attempt<2&&(r.status===502||r.status===503||r.status===504)){await new Promise(function(res){setTimeout(res,400*(attempt+1))});continue}
+if(retryable&&attempt<2&&(r.status===502||r.status===503||r.status===504)){await new Promise(function(res){setTimeout(res,250*(attempt+1))});continue}
 break;
 }
 var out;try{out=await r.json()}catch(e){if(r.ok)throw e}
@@ -302,11 +312,13 @@ $('notice').textContent=s.checkedIn===true
 renderCalendar(s);
 controls();resize();
 }
-async function loadStatus(){
+async function loadStatus(opts){
 var a=$('account').value;if(!a)return;
 var g=++gen;
+var body={account:a};if(opts&&opts.refresh)body.refresh=true;
+if(!current)$('status').textContent='正在读取签到状态…';
 try{
-var r=await api('api/status',{account:a});
+var r=await api('api/status',body);
 if(g!==gen)return;
 if(r.ok===false){current=null;$('hero').hidden=true;$('tiles').hidden=true;$('cal').hidden=true;$('rules').hidden=true;$('status').textContent=r.message||'签到状态读取失败';controls();resize();return}
 renderStatus(r);
@@ -344,7 +356,7 @@ if(typeof r.balance==='number')extra+='\\n兑换后余额 '+money(r.balance);
 if(typeof r.concurrency==='number')extra+='\\n并发 '+r.concurrency;
 $('status').textContent=(r.message||okText)+extra+(r.degraded?'\\n部分刷新信息暂未读取，请稍后刷新状态。':'');
 if(path==='api/redeem')$('code').value='';
-await loadStatus();
+await loadStatus({refresh:true});
 }else{
 if(r.ambiguous||r.do_not_retry){uncertain.add(a);if(path==='api/redeem')$('code').value=''}
 if(r.needConfirm){$('status').textContent='请核对兑换码与目标账号后，再点一次「确认兑换」。'}
@@ -373,18 +385,22 @@ finally{busy=false;controls();resize()}
 }
 $('checkin').onclick=function(){if(!$('checkin').disabled)write('api/checkin',{},'签到完成')};
 $('redeem').onclick=function(){if(!$('redeem').disabled)write('api/redeem',{code:$('code').value,confirm:true},'兑换成功')};
-$('refresh').onclick=async function(){if(busy||$('refresh').disabled)return;busy=true;controls();try{await loadStatus()}finally{busy=false;controls();resize()}};
+$('refresh').onclick=async function(){if(busy||$('refresh').disabled)return;busy=true;controls();try{await loadStatus({refresh:true})}finally{busy=false;controls();resize()}};
 $('lookup2').onclick=lookupHistory;
 $('history-btn').onclick=lookupHistory;
 $('account').onchange=function(){if(!busy){current=null;$('history').textContent='';$('status').textContent='';loadStatus()}};
 $('code').oninput=controls;
 $('reload').onclick=function(){if(!busy)location.reload()};
-/* 收起：先让宿主把卡片高度缩回一行，再退回入口壳（壳会自己重新上报高度）。
-   直接从浏览器打开时没有可回退的历史，给出说明而不是静默无反应。 */
-$('collapse').onclick=function(){
-if(history.length>1){parent.postMessage({magpie:1,method:'size',params:{height:34}},'*');history.back();return}
-$('status').textContent='已经是最外层：从 OmniAI 卡片的「面板」进入后可一键收起。';
+/* 收起 = 就地折叠成一行（不跳转）。宿主给面板壳的 wails.localhost 地址是一次性的，
+   用浏览器历史回退会落到「拒绝连接」，所以折叠与展开都在本页内完成：
+   折叠时把整页收成 34px 一条，并把宿主卡片高度报回一行。 */
+var setCollapsed=function(v){
+document.body.classList.toggle('collapsed',v);
+$('collapsed').hidden=!v;
+if(v){postSize(34)}else{lastSize=0;resize()}
 };
+$('collapse').onclick=function(){setCollapsed(true)};
+$('expand').onclick=function(){setCollapsed(false)};
 load();
 if(PRESET)setTimeout(function(){if($('code').value)$('code').focus()},60);
 if(VIEW){var hh=$(VIEW==='redeem'?'redeem-head':'checkin-head');if(hh&&typeof hh.scrollIntoView==='function')hh.scrollIntoView({block:'start'})}
@@ -406,6 +422,11 @@ export async function startCheckinPanel({ port = 3500, tools, listAccounts, stor
   const active = new Set()
   const waitingBody = new Set()
   const sockets = new Set()
+  // 读状态每次要打 2 轮上游（站点 RTT 实测 ~1s），页面一开一刷就是 4 次往返。
+  // 20 秒内复用同一账号结果；「刷新状态」带 refresh:true 强制回源；签到/兑换成功后立即失效。
+  const STATUS_TTL = 20_000
+  const statusCache = new Map()
+  const statusInflight = new Map()
   const load = async () => {
     let rows
     try { rows = await listAccounts() } catch (error) { throw Object.assign(new Error("账号文件读取失败，请检查登录状态"), { status: 503 }) }
@@ -473,9 +494,21 @@ export async function startCheckinPanel({ port = 3500, tools, listAccounts, stor
       const ctx = { directory, abort: ctrl.signal }
       try {
         if (path === "/api/status") {
+          const fresh = args.refresh === true
+          const hit = fresh ? null : statusCache.get(account)
+          if (hit && Date.now() - hit.at < STATUS_TTL) return reply(200, hit.body, { ...cors, "cache-control": "no-store" })
+          let job = fresh ? null : statusInflight.get(account)
+          if (!job) {
+            // 共享任务不绑请求的 abort：任一页面断开不应连累另一个在等同一条数据的请求。
+            const jobCtx = { directory, abort: new AbortController().signal }
+            job = (async () => tools.omniai_checkin_status.execute({ account }, jobCtx))().finally(() => { if (statusInflight.get(account) === job) statusInflight.delete(account) })
+            if (!fresh) statusInflight.set(account, job)
+          }
           let result
-          try { result = await tools.omniai_checkin_status.execute({ account }, ctx) } catch (e) { const m = toolError(e); return reply(m.status, m.body, cors) }
-          return reply(200, publicStatus(result), cors)
+          try { result = await job } catch (e) { const m = toolError(e); return reply(m.status, m.body, cors) }
+          const body = publicStatus(result)
+          statusCache.set(account, { at: Date.now(), body })
+          return reply(200, body, { ...cors, "cache-control": "no-store" })
         }
         if (path === "/api/history") {
           const pageN = args.page === undefined ? 1 : args.page
@@ -499,7 +532,7 @@ export async function startCheckinPanel({ port = 3500, tools, listAccounts, stor
             else result = await tools.omniai_redeem.execute({ account, code: args.code.trim(), confirm: true }, ctx)
           } catch (e) { const m = toolError(e); return reply(m.status, m.body, cors) }
           const out = publicWrite(result)
-          if (out.success) out.host_refresh = notifyRefresh()
+          if (out.success) { statusCache.delete(account); out.host_refresh = notifyRefresh() }
           return reply(200, out, cors)
         } finally { pending.delete(account) }
       } finally { active.delete(ctrl) }

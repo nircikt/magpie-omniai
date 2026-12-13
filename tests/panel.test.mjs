@@ -128,6 +128,30 @@ test("status 白名单：只透出签到字段，邮箱/密钥/JWT 不出服务�
   } finally { await panel.close() }
 })
 
+test("状态读取：20 秒内命中缓存，refresh:true 与写入后强制回源", async () => {
+  const { panel, token, calls } = await start()
+  try {
+    const acct = (await (await fetch(`http://127.0.0.1:${panel.port}/api/accounts`, { headers: base(panel, { "x-omniai-ui-token": token }) })).json()).accounts[0].id
+    const post = (body) => fetch(`http://127.0.0.1:${panel.port}/api/status`, { method: "POST", headers: base(panel, H(token)), body: JSON.stringify({ account: acct, ...body }) })
+    const count = () => calls.filter(c => c[0] === "status").length
+    const r1 = await post({})
+    assert.equal(r1.status, 200)
+    const body1 = await r1.json()
+    assert.equal(count(), 1, "首次读取必须回源")
+    const r2 = await post({})
+    assert.equal(r2.status, 200)
+    assert.equal((await r2.json()).amount, body1.amount)
+    assert.equal(count(), 1, "20 秒内同账号应命中缓存，不再打上游")
+    const r3 = await post({ refresh: true })
+    assert.equal(r3.status, 200)
+    assert.equal(count(), 2, "refresh:true 必须强制回源")
+    const w = await fetch(`http://127.0.0.1:${panel.port}/api/checkin`, { method: "POST", headers: base(panel, H(token)), body: JSON.stringify({ account: acct }) })
+    assert.equal(w.status, 200)
+    await post({})
+    assert.equal(count(), 3, "写入成功后缓存必须失效")
+  } finally { await panel.close() }
+})
+
 test("写语义：checkin 只调一次工具；redeem 缺 confirm 不执行；超长卡密 400", async () => {
   const { panel, token, calls } = await start()
   try {
@@ -230,12 +254,18 @@ test("页面：入口壳与回环页都带签到/兑换元素，CSP 允许回环
     // 兑换码不再重复出现「标题 + 标签」两遍：section-head 之后直接是输入框（带 aria-label）
     assert.match(html, /aria-label="兑换码"/)
     assert.ok(!/<label>兑换码<input/.test(html), "不应再有重复的可见标签")
-    // 面板展开后必须能收起：顶部有「收起」，用 history.back() 回入口壳，并把高度先缩回一行
+    // 收起必须是就地折叠：宿主给面板壳的 wails.localhost 地址一次性，history 回退会「拒绝连接」
     assert.match(html, /id="collapse"/)
-    assert.match(html, /history\.length>1/)
-    assert.match(html, /history\.back\(\)/)
-    assert.match(html, /params:\{height:34\}/)
+    assert.match(html, /id="collapsed"/)
+    assert.match(html, /setCollapsed/)
+    assert.match(html, /postSize\(34\)/)
+    assert.ok(!/history\.back\(\)/.test(html), "不得用 history.back 收起")
     assert.match(html, /id="top">/, "顶部工具栏不能默认隐藏，否则收起按钮不可达")
+    // 流畅性：内容就绪前不上报高度（避免卡片先缩后涨的抖动），合并到一帧、同值不重发
+    assert.match(html, /var lastSize=0/)
+    assert.match(html, /requestAnimationFrame/)
+    assert.match(html, /if\(!ready&&!document\.body\.classList\.contains\('collapsed'\)\)return/)
+    assert.ok(!/observe\(document\.body\);resize\(\)/.test(html), "首帧不应无条件上报高度")
   } finally { await panel.close() }
   // 桥接壳：兑换码只随导航进 redeem 视图，编码后拼接，不落地存储；必须有显式「兑换」按钮
   const shell = readFileSync(new URL("../ui/panel.js", import.meta.url), "utf8")
