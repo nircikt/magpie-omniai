@@ -81,9 +81,12 @@ test("闸序：Host/Origin/token 全部在业务之前，预检先于 token", as
     // Host 不匹配（伪造 Host 头）
     const badHost = await fetch(url, { headers: { host: "evil.example" } })
     assert.equal(badHost.status, 403)
-    // 缺失 Origin → 403（回环页面一定会带）
+    // 缺失 Origin：同源 GET 不带 Origin，token 闸仍是硬闸 → 无 token 403、带正确 token 200
     const noOrigin = await fetch(url)
     assert.equal(noOrigin.status, 403)
+    const sameOrigin = await fetch(url, { headers: { "x-omniai-ui-token": token } })
+    assert.equal(sameOrigin.status, 200)
+    assert.equal(sameOrigin.headers.get("vary"), "Origin")
     // 预检不携带自定义 token 头，必须在 token 闸之前应答
     const preflight = await fetch(url, { method: "OPTIONS", headers: base(panel) })
     assert.equal(preflight.status, 204)
@@ -225,14 +228,20 @@ test("页面：入口壳与回环页都带签到/兑换元素，CSP 允许回环
     assert.match(html, /var PRESET=/)
     assert.match(html, /history\.replaceState/)
   } finally { await panel.close() }
-  // 桥接壳：卡密只随导航进 redeem 视图，编码后拼接，不落地存储；必须有显式「兑换」按钮
+  // 桥接壳：兑换码只随导航进 redeem 视图，编码后拼接，不落地存储；必须有显式「兑换」按钮
   const shell = readFileSync(new URL("../ui/panel.js", import.meta.url), "utf8")
   assert.match(shell, /view=redeem&code=/)
   assert.match(shell, /encodeURIComponent/)
   assert.match(shell, /entry-redeem/)
-  assert.ok(!/localStorage|sessionStorage/.test(shell), "壳不应落地卡密")
+  assert.ok(!/localStorage|sessionStorage/.test(shell), "壳不应落地兑换码")
   const shellHtml = readFileSync(new URL("../ui/panel.html", import.meta.url), "utf8")
   assert.match(shellHtml, /id="entry-redeem"[^>]*>兑换</)
+  // 样式契约：hidden 必须压过 .grid/.cal 的 display，栅格列必须 minmax(0,1fr) 防溢出
+  const css = readFileSync(new URL("../ui/panel.css", import.meta.url), "utf8")
+  assert.match(css, /\[hidden\]\{display:none!important\}/)
+  assert.equal(css.match(/minmax\(0,1fr\)/g).length, 2)
+  assert.match(css, /--text:#18181b/)
+  assert.match(css, /--primary:#27272a/)
 })
 
 test("面板缺少必需工具时启动即失败（契约闸）", async () => {

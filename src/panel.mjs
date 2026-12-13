@@ -437,9 +437,11 @@ export async function startCheckinPanel({ port = 3500, tools, listAccounts, stor
     }
     if (!path.startsWith("/api/")) return reply(404, { message: "入口不存在" })
     // Opaque-origin requests carry the string "null", not a JS null.
+    // Same-origin GET carries no Origin header at all; the Host + token gates
+    // below still bind the request to this panel, so a missing Origin is allowed.
     const origin = req.headers.origin
-    if (origin !== "null" && origin !== "http://127.0.0.1:" + actualPort && origin !== "http://localhost:" + actualPort) return reply(403, { message: "页面来源不匹配" })
-    const cors = { "access-control-allow-origin": origin, vary: "Origin" }
+    if (origin !== undefined && origin !== "null" && origin !== "http://127.0.0.1:" + actualPort && origin !== "http://localhost:" + actualPort) return reply(403, { message: "页面来源不匹配" })
+    const cors = origin === undefined ? { vary: "Origin" } : { "access-control-allow-origin": origin, vary: "Origin" }
     // The custom token header triggers a preflight; it must answer before the token gate.
     if (req.method === "OPTIONS") return reply(204, null, { ...cors, "access-control-allow-methods": "GET, POST", "access-control-allow-headers": "content-type, x-omniai-ui-token" })
     const given = req.headers["x-omniai-ui-token"]
