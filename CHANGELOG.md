@@ -2,7 +2,7 @@
 
 ## 0.3.4 — 2026-12-13
 
-第四轮全面自检（四路修复代理 + 主代理 pristine 复现 + 独立复审两轮 + 边界复核），约 47 个确证缺陷。冻结树 Node v22.24.0 / v24.21.0 各 **522/522** 测试通过（0 fail / 0 cancelled / 0 skipped，39 个测试文件），check 门禁 **422/422**；首轮新增回归与独立探针已保留修前失败证据；第二轮10项独立逐项旧树验证为6红/1绿/3不适用（BOM旧树已绿，新reader API旧树不存在），R4-4d/e/f 信号传递与���节帽另做隔离回退红绿对照。详细证据见 `docs/audit-v0.3.4.md`。
+第四轮全面自检（四路修复代理 + 主代理 pristine 复现 + 独立复审两轮 + 边界复核），约 47 个确证缺陷。冻结树 Node v22.24.0 / v24.21.0 各 **522/522** 测试通过（0 fail / 0 cancelled / 0 skipped，39 个测试文件），check 门禁 **422/422**；首轮新增回归与独立探针已保留修前失败证据；第二轮10项独立逐项旧树验证为6红/1绿/3不适用（BOM旧树已绿，新reader API旧树不存在），R4-4d/e/f 信号传递与字节帽另做隔离回退红绿对照。详细证据见 `docs/audit-v0.3.4.md`。
 
 ### 签到调度（P1 为主）
 - **D 派发后取消**：已派发后 abort 不再伪装 `skipped:"aborted"` 零落盘；写 `lastOutcome:"ambiguous"` + 退避 + append-only `ambiguous` 账本行，返回 `ambiguous/inProgress/dispatched`，下一 tick `not_due` 不再双 POST。
