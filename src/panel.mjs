@@ -192,7 +192,7 @@ function page(token) {
 <li>每月 1 日重置，从基础额度开始</li>
 </ul>
 <p id="redeem-head" class="section-head">兑换码</p>
-<label>兑换码<input id="code" type="password" autocomplete="off" spellcheck="false" maxlength="${MAX_CODE}" placeholder="请输入兑换码（不是 sk- API key）"></label>
+<input id="code" class="code-field" type="password" aria-label="兑换码" autocomplete="off" spellcheck="false" maxlength="${MAX_CODE}" placeholder="请输入兑换码（不是 sk- API key）">
 <p class="note">兑换码区分大小写</p>
 <div class="bar"><button id="redeem" type="button" disabled>确认兑换</button><button id="history-btn" type="button" disabled>兑换历史</button></div>
 <ul class="rules" id="redeem-rules">

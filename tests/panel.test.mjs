@@ -227,6 +227,9 @@ test("页面：入口壳与回环页都带签到/兑换元素，CSP 允许回环
     // 卡片里粘贴的卡密只经 ?code= 进兑换视图，页面填入后必须从地址栏清掉，且不自动提交
     assert.match(html, /var PRESET=/)
     assert.match(html, /history\.replaceState/)
+    // 兑换码不再重复出现「标题 + 标签」两遍：section-head 之后直接是输入框（带 aria-label）
+    assert.match(html, /aria-label="兑换码"/)
+    assert.ok(!/<label>兑换码<input/.test(html), "不应再有重复的可见标签")
   } finally { await panel.close() }
   // 桥接壳：兑换码只随导航进 redeem 视图，编码后拼接，不落地存储；必须有显式「兑换」按钮
   const shell = readFileSync(new URL("../ui/panel.js", import.meta.url), "utf8")
