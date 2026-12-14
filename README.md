@@ -1,10 +1,10 @@
 # magpie-omniai
 
-把 [sub.omniai.cc](https://sub.omniai.cc)（**Sub2API** 网关，站点版本 0.2.18）接进 magpie 的 provider 插件：用站点签发的 API Key 反代 `https://sub.omniai.cc/v1`，并补齐额度、自动签到、同包工具、模型目录与流式协议的完整契约。
+把 [sub.omniai.cc](https://sub.omniai.cc)（**Sub2API** 网关，站点版本 0.2.18）接进 magpie 的 provider 插件：用站点签发的 API Key 反代 `https://sub.omniai.cc/v1`，并补齐额度、自动签到、签到/兑换面板、模型目录与流式协议的完整契约。
 
-当前版本 **0.3.15**。
+当前版本 **0.4.0**：不再向 agent 暴露 MCP 工具（不返回 `tool` 钩子），其余能力与 0.3.15 相同。
 
-## 0.3.15 的能力与限制一览
+## 0.4.0 的能力与限制一览
 
 | 能力 | 实际情况 | 限制 |
 |---|---|---|
@@ -12,9 +12,8 @@
 | 额度：纯 Key | 支持。`GET /v1/usage` 是**纯 Key 可读**的额度端点：余额、今日用量、`model_stats` 都能读 | 只有 Key 与分组维度，看不到订阅窗口的分组名 |
 | 额度：站点账号 | 支持。`/api/v1/subscriptions/progress` 的订阅窗口 + 钱包余额 + Key 额度 | 需要邮箱+密码登录（JWT），纯 Key 登录读不到订阅窗口 |
 | 自动签到 | 支持，走 magpie 原生 `auth.checkin` 钩子（`GET /api/checkin/status`、`POST /api/checkin`） | **需要站点账号登录**；纯 Key 登录按契约返回 `ineligible`（不是失败、不清登录态） |
-| 同包 tools | 支持，工具声明在同一个包（`tool` 钩子），不另建插件 | 工具只读站点已有的账号态数据；写操作要确认，歧义时返回 `ambiguous` |
-| 站点活动覆盖 | 活动、公告、Key 列表、积分/额度这类站点页信息做成只读工具 + 额度窗口 | 站点关闭的页（如模型广场 `model_plaza_enabled=false`）不造数据 |
-| provider 面板（0.3.5） | OmniAI provider 卡片上「每日签到与兑换」入口：签到日历、今日金额/连续天数/本月统计、领取、兑换码兑换与兑换历史 | 仅支持站点账号登录（纯 Key 无签到/兑换身份）；回环服务只做传输壳，业务仍走同包工具；`uiPort` 可改默认端口 3500，`ui:false` 可关闭 |
+| agent 工具（MCP） | **0.4.0 起移除**：不再返回 `tool` 钩子，magpie 不注册本插件的 MCP server，agent 看不到任何 `omniai_*` 工具 | 需要 agent 调用站点工具的请留在 0.3.15；聊天、额度、签到与面板不受影响 |
+| provider 面板（0.3.5） | OmniAI provider 卡片上「每日签到与兑换」入口：签到日历、今日金额/连续天数/本月统计、领取、兑换码兑换与兑换历史 | 仅支持站点账号登录（纯 Key 无签到/兑换身份）；回环服务只做传输壳，业务仍走包内工具（仅面板可达）；`uiPort` 可改默认端口 3500，`ui:false` 可关闭 |
 | 流式 | 行状态机同时认 **CRLF / CR / LF**，错误帧走错误通道，不阻塞首字 | 站点事件是 Responses 风格（`response.created` / `response.output_text.delta` / `response.completed`） |
 | 模型目录 | `GET /v1/models` 动态拉取，按 Key 隔离缓存，失败保留 **last-good** 目录 | 未登录 0 个模型（站点不提供匿名目录），插件不编造 id；网关不给上下文长度，插件不伪造 `limit.context` |
 
@@ -51,7 +50,7 @@ magpie provider on omniai           # 登录后才会出现这个 provider
 三种方式，任选一种：
 
 1. **API Key（sk-…）** —— 粘贴站点「API Keys」页创建的 Key。聊天 + 纯 Key 额度（`/v1/usage`）可用；订阅窗口与自动签到不可用（没有 JWT）。
-2. **站点账号登录（邮箱 + 密码）** —— 插件调用 `/api/v1/auth/login`，自动取用现有 active Key（没有就按首个可用分组创建一个），同时持有 JWT：可用于订阅窗口、自动签到与站点活动工具。
+2. **站点账号登录（邮箱 + 密码）** —— 插件调用 `/api/v1/auth/login`，自动取用现有 active Key（没有就按首个可用分组创建一个），同时持有 JWT：可用于订阅窗口、自动签到与签到/兑换面板。
    - 账号启用 TOTP 2FA 时，请改用方式 1。
    - 密码只在登录请求里使用，不落盘；落盘的是 Key + JWT refresh_token。
    - 读 Key 列表失败时**绝不新建 Key**（`POST /keys` 不幂等），同一邮箱的登录用账号锁串行化。
@@ -80,9 +79,9 @@ magpie plugin options magpie-omniai '{"autoCheckin":true}'
 - 巡检间隔 10 分钟，失败退避 30 分钟；按站点北京时间日界与 `next_reset_at` 判断下次资格。
 - 同日账本 + 跨进程锁防止重复提交；只有明确 `pending` 才 POST，状态不明不猜、不重发写请求。
 - **只在 magpie 常驻进程运行期间有效**；magpie 关闭时不签到，也不是 Windows 系统计划任务。短命 CLI 进程通过持久账本/锁避免重复提交，不能代替常驻调度。
-- 多账号必须精确选择账号；无明确选择时停止，不按“最近保存”自动换号。可用 `checkinAccount:"omniai#槽位"` 固定自动签到账号；工具用 `account` 参数，宿主有明确账号上下文时沿用该槽位。
-- 宿主可能为浏览器 OAuth 导入新增槽位，同时保留原纯 Key 槽；从 `magpie plugin list --json` 的账号记录确认槽位，然后设置 `{"autoCheckin":true,"checkinAccount":"omniai#槽位"}`。兑换工具传同一 `account`。
-- 签到、工具、额度与宿主续期共享 refresh 协调。轮换先保存插件自持会话副本，再尝试宿主写回；副本按账号/Key/登录代际绑定，宿主写回失败如实标记 `degraded`。API Key 始终保留。
+- 多账号必须精确选择账号；无明确选择时停止，不按“最近保存”自动换号。可用 `checkinAccount:"omniai#槽位"` 固定自动签到账号；面板请求用 `account` 参数，宿主有明确账号上下文时沿用该槽位。
+- 宿主可能为浏览器 OAuth 导入新增槽位，同时保留原纯 Key 槽；从 `magpie plugin list --json` 的账号记录确认槽位，然后设置 `{"autoCheckin":true,"checkinAccount":"omniai#槽位"}`。面板里的兑换同样用这个 `account`。
+- 签到、面板、额度与宿主续期共享 refresh 协调。轮换先保存插件自持会话副本，再尝试宿主写回；副本按账号/Key/登录代际绑定，宿主写回失败如实标记 `degraded`。API Key 始终保留。
 
 - 站点账号登录：`GET /api/checkin/status` 判断今天是否已签，未签则 `POST /api/checkin`；站点信封用数字 `code`，`claimCheckin`/`checkinStatus` 来自 `src/checkin.mjs`，结果如实上报（`claimed/done/ineligible/inactive/failed`）。状态接口只能**否决**（无权限 `ineligible`、未开启 `inactive`、已签 `done`），只有明确 `checked_in:false` 或 `can_checkin:true` 才 `pending`；空 `{}`/资格字段缺失返回 `failed`，不自动领取。金额用严格数值读取，缺值不谎称领取成功。
 - 纯 Key 登录：返回 **`ineligible`**（没有 JWT，站点不允许 Key 签到），不是 `failed`，也不清登录态。
@@ -95,28 +94,28 @@ magpie plugin options magpie-omniai '{"autoCheckin":true}'
 - **last-good**：目录拉取失败时保留上一次成功的目录，不清空、不让卡片瞬间变 0 个模型。
 - 网关不返回上下文长度与模态，插件不伪造 `limit.context`；能力位按模型家族推断（`gpt-6` / `gpt-6.1` / `gpt-5.x` 家族 = 多模态 + 推理 + 工具，其余保守给纯文本）。
 
-## 同包 tools
+## 包内工具（0.4.0 起仅面板可用）
 
-工具和 provider 在同一个包里（`tool` 钩子），装一次插件就都有。当前声明：
+0.4.0 不再返回 `tool` 钩子：magpie 不会为本插件注册 MCP server，agent 调不到任何 `omniai_*` 工具。工具实现仍在同一个包里，只服务于 provider 卡片面板（签到/兑换）与离线测试。
 
-| 工具 | 读/写 | 覆盖 |
-|---|---|---|
-| `omniai_usage` | 只读 | Key 级 `/v1/usage`；有 JWT 时再补余额与订阅进度 |
-| `omniai_models` | 只读 | `/v1/models` 目录（`force` 可强刷） |
-| `omniai_checkin_status` | 只读 | 今日签到状态（可查指定月份） |
-| `omniai_checkin` | 写 | 执行签到（结果如实回报，已签不重领） |
-| `omniai_announcements` | 只读 | 站点公告 |
-| `omniai_points_summary` | 只读 | 推荐/积分汇总（`/api/referrals/summary`） |
-| `omniai_key_list` | 只读 | 站点账号的 Key 列表（状态/分组/额度；不输出完整明文） |
-| `omniai_key_update` | 写 | 改 Key 名称/分组（需确认） |
-| `omniai_redeem` | 写 | 兑换兑换码（`confirm:true`，只 POST 一次） |
-| `omniai_redeem_history` | 只读 | 兑换记录分页，用于核对歧义提交是否已入账 |
+| 工具 | 读/写 | 覆盖 | 面板入口 |
+|---|---|---|---|
+| `omniai_checkin_status` | 只读 | 今日签到状态（可查指定月份） | 有 |
+| `omniai_checkin` | 写 | 执行签到（结果如实回报，已签不重领） | 有 |
+| `omniai_redeem` | 写 | 兑换兑换码（`confirm:true`，只 POST 一次） | 有 |
+| `omniai_redeem_history` | 只读 | 兑换记录分页，用于核对歧义提交是否已入账 | 有 |
+| `omniai_usage` | 只读 | Key 级 `/v1/usage`；有 JWT 时再补余额与订阅进度 | 无 |
+| `omniai_models` | 只读 | `/v1/models` 目录（`force` 可强刷） | 无 |
+| `omniai_announcements` | 只读 | 站点公告 | 无 |
+| `omniai_points_summary` | 只读 | 推荐/积分汇总（`/api/referrals/summary`） | 无 |
+| `omniai_key_list` | 只读 | 站点账号的 Key 列表（状态/分组/额度；不输出完整明文） | 无 |
+| `omniai_key_update` | 写 | 改 Key 名称/分组（需确认） | 无 |
 
+- 面板只调用前四个；其余实现仍随包发布并有测试覆盖，但没有任何 agent 入口。
 - 写操作带 `needConfirm`，兑换还要求参数 `confirm:true`；目标不唯一时返回 `ambiguous`，绝不猜。
-- 兑换码原样保留大小写，只提交一次。超时/断连表示**结果未知**，不自动重发 POST；用 `omniai_redeem_history` 核对是否已入账。成功后重新读取最新余额与并发数；补充读取失败用 `degraded` 如实说明，不撤销已成功的兑换。
-- 宿主注册的完整名前缀为 `magpie-omniai_`（实测），例如 `magpie-omniai_omniai_redeem_history`；源码仍声明短名。
-- 纯 Key 登录时，依赖 JWT 的工具返回 `need_sign_in`，签到钩子返回 `ineligible`；`omniai_usage` / `omniai_models` 纯 Key 也能用。
-- 站点关闭的功能（模型广场等）不提供工具，也不返回假数据。
+- 兑换码原样保留大小写，只提交一次。超时/断连表示**结果未知**，不自动重发 POST；用兑换历史核对是否已入账。成功后重新读取最新余额与并发数；补充读取失败用 `degraded` 如实说明，不撤销已成功的兑换。
+- 纯 Key 登录时，签到钩子返回 `ineligible`，面板的签到/兑换不可用（没有 JWT）。
+- 站点关闭的功能（模型广场等）面板不提供入口，也不返回假数据。
 
 ## 流式与协议
 
@@ -158,7 +157,7 @@ node scripts/verify-release.mjs .    # 发布门：工作区干净、tag==HEAD�
 ```
 
 - `npm test` 用 `node --test tests/*.test.mjs` 做 glob 发现，新增测试文件自动纳入，不在脚本里列文件名。
-- `npm run check` 会断言：版本 = `package.json`、打包清单只含运行所需文件、README 不含过时说法、provider 声明 `@ai-sdk/openai`、`tool` 与 `auth.checkin` 钩子存在、`src/usage-key.mjs` 与 checkin 模块存在、CRLF 测试存在、CI 工作流存在。
+- `npm run check` 会断言：版本 = `package.json`、打包清单只含运行所需文件、README 不含过时说法、provider 声明 `@ai-sdk/openai`、**不返回 `tool` 钩子（MCP 已移除）**且 `auth.checkin` 钩子存在、面板内部工具表可执行、`src/usage-key.mjs` 与 checkin 模块存在、CRLF 测试存在、CI 工作流存在。
 - `verify-release.mjs` 的 tag 可省略，缺省从 `package.json` 的 version 推导成 `v<version>`；tag 与版本不一致直接判失败。
 - 装机后真机复核（需登录）：`magpie provider test omniai`、经网关发一条普通对话与一条流式对话、看额度卡片是否读到 `/v1/usage`、看 `auth.checkin` 结果（站点账号 vs 纯 Key 的 `ineligible`）。
 

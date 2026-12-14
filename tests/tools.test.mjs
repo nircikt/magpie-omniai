@@ -1,4 +1,4 @@
-// 集成回归：tool 钩子与真实模块的**签名/凭据**必须对得上，单测绿不代表装配可用。
+// 集成回归：包内工具（面板调用）与真实模块的**签名/凭据**必须对得上，单测绿不代表装配可用。
 // 这两条各自钉死一个真实事故：
 //   1) 工具曾用 `fn({fetchImpl, jwt, ...})` 调 `checkinStatus(fetchImpl, jwt, {signal})` —— 位置参数错位，
 //      真机上 fetchImpl 收成对象、jwt 收成 undefined，签到工具必坏（单测因为桩函数宽松而全绿）。
@@ -63,7 +63,7 @@ test("tool 凭据兜底：宿主不注入 getAuth 时从 plugin-auth.json 读登
       return json({ object: "list", data: [{ id: "gpt-6-astra", type: "model" }] })
     }
     const plugin = await OmniAIPlugin({ directory: dir }, { fetch: fetchImpl })
-    const out = await plugin.tool.omniai_models.execute({}, {})
+    const out = await plugin._internal.tools.omniai_models.execute({}, {})
     assert.equal(out.ok, true)
     assert.deepEqual(out.models, ["gpt-6-astra"])
     assert.ok(seen[0].includes("/v1/models"))
@@ -85,13 +85,13 @@ test("tool 签到：位置参数契约与 src/checkin.mjs 对齐（fetchImpl, jw
   const plugin = await OmniAIPlugin({ getAuth: async () => auth }, { fetch: fetchImpl, checkinDirectory: directory })
 
   const abort = new AbortController()
-  const status = await plugin.tool.omniai_checkin_status.execute({}, { abort: abort.signal })
+  const status = await plugin._internal.tools.omniai_checkin_status.execute({}, { abort: abort.signal })
   assert.equal(status.ok, true)
   assert.equal(calls[0].url, "https://sub.omniai.cc/api/checkin/status")
   assert.equal(calls[0].auth, "Bearer jwt-checkin-1", "JWT 必须真的传到 checkin 模块（位置参数错位会退化成 undefined）")
   assert.equal(calls[0].signal, true, "ctx.abort 必须透传")
 
-  const claim = await plugin.tool.omniai_checkin.execute({}, { abort: abort.signal })
+  const claim = await plugin._internal.tools.omniai_checkin.execute({}, { abort: abort.signal })
   assert.equal(claim.ok, true)
   assert.equal(calls[1].url, "https://sub.omniai.cc/api/checkin/status", "共享核心必须先确认待领取状态")
   assert.equal(calls[2].url, "https://sub.omniai.cc/api/checkin")
@@ -112,7 +112,7 @@ test("tool 签到：ctx.abort 取消后不再打上游（取消绝不伪装成�
   }
   const auth = { type: "api", key: "sk-checkin-2", access: "jwt-checkin-2", expires: Date.now() + 600_000 }
   const plugin = await OmniAIPlugin({ getAuth: async () => auth }, { fetch: fetchImpl })
-  const out = await plugin.tool.omniai_checkin.execute({}, { abort: abort.signal }).then(() => null, (e) => e)
+  const out = await plugin._internal.tools.omniai_checkin.execute({}, { abort: abort.signal }).then(() => null, (e) => e)
   assert.ok(out, "取消要如实报错，不能返回 {ok:true}")
   assert.equal(hits, 0, "已取消先退出，零上游请求")
 })
@@ -121,7 +121,7 @@ test("tool 签到：纯 Key（无 JWT）→ need_sign_in，且不打上游", asy
   let hits = 0
   const fetchImpl = async () => { hits += 1; return json({ code: 0, data: {} }) }
   const plugin = await OmniAIPlugin({ getAuth: async () => ({ type: "api", key: "sk-only-key" }) }, { fetch: fetchImpl })
-  const err = await plugin.tool.omniai_checkin.execute({}, {}).then(() => null, (e) => e)
+  const err = await plugin._internal.tools.omniai_checkin.execute({}, {}).then(() => null, (e) => e)
   assert.equal(err?.code, "need_sign_in")
   assert.equal(hits, 0, "无 JWT 时不打上游")
 })

@@ -167,7 +167,7 @@ test('getStoredAuth ignores {data:undefined} stubs and falls back to disk by exa
       },
     })
     // 纯 Key 场景（无 access）下工具应能从磁盘槽位读到 key 并走 /keys。
-    const keys = await plugin.tool.omniai_key_list.execute({}, {})
+    const keys = await plugin._internal.tools.omniai_key_list.execute({}, {})
     assert.equal(keys.count, 1)
     assert.equal(keys.keys[0].name, 'cli')
   } finally {
@@ -207,7 +207,7 @@ test('tool explicit account overrides host slot and rotates into that exact slot
       assert.equal(init.headers.authorization,'Bearer new-slot1')
       return json({items:[],total:0})
     }})
-    const result = await plugin.tool.omniai_redeem_history.execute({account:'slot1'})
+    const result = await plugin._internal.tools.omniai_redeem_history.execute({account:'slot1'})
     assert.equal(result.ok,true)
     assert.equal(writes.length,1)
     assert.equal(writes[0].path.id,'omniai#slot1')
@@ -230,7 +230,7 @@ test('host refresh without set persists rotation across plugin reconstruction', 
     const {resetSessionManager} = await import('../src/session-manager.mjs')
     resetSessionManager()
     const b = await OmniAIPlugin({directory},{fetch:fetchImpl})
-    assert.equal((await b.tool.omniai_redeem_history.execute({})).ok,true)
+    assert.equal((await b._internal.tools.omniai_redeem_history.execute({})).ok,true)
     assert.equal(refreshes,1,'reconstruction must recover rotated refresh without consuming original twice')
   } finally {rmSync(directory,{recursive:true,force:true})}
 })
@@ -250,7 +250,7 @@ test('refresh writeback preserves a concurrent replacement sign-in', async () =>
       }
       return json({items:[],total:0})
     }})
-    await plugin.tool.omniai_redeem_history.execute({})
+    await plugin._internal.tools.omniai_redeem_history.execute({})
     assert.equal(writes,0,'old rotation must not replace concurrent login')
     const {readAuthFile} = await import('../src/credstore.mjs')
     assert.equal(readAuthFile({dir:directory}).key,replacement.key)
@@ -284,6 +284,6 @@ test('tool missing account stays ambiguous even when host keyFor returns base pr
   try {
     writeFileSync(join(directory, 'plugin-auth.json'), JSON.stringify({ omniai:{type:'api',key:'fixture-base'}, 'omniai#other':{type:'api',key:'fixture-other'} }))
     const plugin = await OmniAIPlugin({directory, magpie:{account:()=> 'omniai'}}, {fetch:async()=>{throw new Error('unexpected network')}})
-    await assert.rejects(plugin.tool.omniai_usage.execute({}, {}), error => error.code === 'account_ambiguous')
+    await assert.rejects(plugin._internal.tools.omniai_usage.execute({}, {}), error => error.code === 'account_ambiguous')
   } finally { rmSync(directory, {recursive:true,force:true}) }
 })

@@ -1,5 +1,5 @@
 // 凭据来源：magpie 的 plugin-auth.json（宿主登录后落盘的那一份，与插件自身请求用的是同一记录）。
-// tool 钩子的 ctx 只有 abort/directory，宿主不保证向工厂注入 getAuth，也不保证有 client.auth.get()；
+// 工具调用的 ctx 只有 abort/directory，宿主不保证向工厂注入 getAuth，也不保证有 client.auth.get()；
 // 因此这里提供只读兜底：按明确存储键/身份选择；多账号缺省报歧义，绝不按保存时间换号。
 // 唯一写凭据的地方是登录/续期，本模块只读，绝不回写。
 import { readFileSync } from "node:fs"

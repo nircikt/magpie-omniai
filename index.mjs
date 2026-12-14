@@ -292,7 +292,7 @@ export const OmniAIPlugin = async (input, options) => {
     }
   }
 
-  // 同包工具表：面板服务与 tool 钩子共用同一份实例（同一套凭据/防重/脱敏）。
+  // 包内工具表：只给面板服务用（0.4.0 起不返回 tool 钩子，agent 不可达），同一套凭据/防重/脱敏。
   const tools = createTools({
     fetchImpl,
     // claim 根固定为插件稳定目录，与工具调用的项目工作目录（ctx.directory）解耦，防跨目录双花。
@@ -631,10 +631,8 @@ export const OmniAIPlugin = async (input, options) => {
       },
     },
 
-    // 同包工具钩子：不建独立包；execute 复用登录态，ctx.abort 透传
-    // 凭据来源：注入 getAuth（测试/兼容）→ plugin-auth.json 只读兜底（按宿主槽位精确选账号）；
-    // 宿主 client.auth.get 实测是 {data:undefined} stub，不可用
-    tool: tools,
+    // 0.4.0 起不返回 tool 钩子：magpie 不再为本插件开 MCP server，agent 看不到任何 omniai_* 工具。
+    // 工具实现仍留在包内，只给 provider 卡片面板（签到/兑换）和测试用，凭据来源与取消语义不变。
 
     _internal: {
       PROVIDER, BASE, SITE, VERSION,
@@ -642,6 +640,7 @@ export const OmniAIPlugin = async (input, options) => {
       resetUsageCache: () => { SHARED.cache.clear(); SHARED.inflight.clear() },
       resetCatalogCache: () => catalog.clear(),
       createTools,
+      tools,
     },
   }
   // 自动签到显式开启；宿主常驻期间运行，关闭 magpie 时不运行。

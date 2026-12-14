@@ -276,21 +276,22 @@ const TOOL_NAMES = [
   "omniai_points_summary", "omniai_redeem_history",
 ]
 
-test("tool 同包钩子：十个工具短名注册，JSON Schema 与写操作确认标记齐全", async () => {
+test("包内工具表：不返回 tool 钩子（无 MCP），十个工具短名与 JSON Schema 仍齐全", async () => {
   const plugin = await OmniAIPlugin({ client: {} }, { fetch: async () => json({}) })
-  assert.ok(plugin.tool && typeof plugin.tool === "object")
-  assert.deepEqual(Object.keys(plugin.tool).sort(), [...TOOL_NAMES].sort())
+  assert.equal(plugin.tool, undefined, "0.4.0 起不暴露 tool 钩子")
+  assert.ok(plugin._internal.tools && typeof plugin._internal.tools === "object")
+  assert.deepEqual(Object.keys(plugin._internal.tools).sort(), [...TOOL_NAMES].sort())
   for (const name of TOOL_NAMES) {
-    const tool = plugin.tool[name]
+    const tool = plugin._internal.tools[name]
     assert.ok(tool.description && typeof tool.description === "string", name)
     assert.equal(tool.args.type, "object", name)
     assert.equal(tool.args.additionalProperties, false, name)
     assert.ok(tool.args.properties && typeof tool.args.properties === "object", name)
     assert.equal(typeof tool.execute, "function", name)
   }
-  assert.equal(plugin.tool.omniai_redeem.needConfirm, true)
-  assert.equal(plugin.tool.omniai_key_update.needConfirm, true)
-  assert.deepEqual(plugin.tool.omniai_redeem.args.required, ["code"])
+  assert.equal(plugin._internal.tools.omniai_redeem.needConfirm, true)
+  assert.equal(plugin._internal.tools.omniai_key_update.needConfirm, true)
+  assert.deepEqual(plugin._internal.tools.omniai_redeem.args.required, ["code"])
 })
 
 async function rejectionOf(promise) {
@@ -313,22 +314,22 @@ test("tool execute：Key 类读工具走网关，JWT 类工具纯 Key 返回 nee
   let current = auth
   const plugin = await OmniAIPlugin({ getAuth: async () => current }, { fetch: fetchImpl })
   plugin._internal.resetCatalogCache()
-  const usage = await plugin.tool.omniai_usage.execute({}, {})
+  const usage = await plugin._internal.tools.omniai_usage.execute({}, {})
   assert.deepEqual(usage, { ok: true, usage: { balance: 12.5, today: { used: 1 } } })
-  const models = await plugin.tool.omniai_models.execute({}, {})
+  const models = await plugin._internal.tools.omniai_models.execute({}, {})
   assert.deepEqual(models, { ok: true, count: 1, models: ["gpt-6-astra"] })
   assert.equal(calls[0][1], "Bearer sk-tool-0001")
 
   current = { type: "api", key: "sk-tool-0001", access: "jwt-tool", expires: Date.now() + 600_000 }
   const jwtPlugin = plugin
-  const announcements = await jwtPlugin.tool.omniai_announcements.execute({ limit: 5 }, {})
+  const announcements = await jwtPlugin._internal.tools.omniai_announcements.execute({ limit: 5 }, {})
   assert.deepEqual(announcements, { ok: true, count: 1, announcements: [{ id: 1, title: "hi" }] })
-  const points = await jwtPlugin.tool.omniai_points_summary.execute({}, {})
+  const points = await jwtPlugin._internal.tools.omniai_points_summary.execute({}, {})
   assert.deepEqual(points, { ok: true, summary: { points: 3 } })
 
   for (const name of ["omniai_checkin_status", "omniai_checkin", "omniai_redeem", "omniai_key_list", "omniai_key_update"]) {
     current = auth
-    const err = await rejectionOf(plugin.tool[name].execute(name === "omniai_redeem" ? { code: "X", confirm: true } : name === "omniai_key_update" ? { id: 1, name: "n" } : {}, {}))
+    const err = await rejectionOf(plugin._internal.tools[name].execute(name === "omniai_redeem" ? { code: "X", confirm: true } : name === "omniai_key_update" ? { id: 1, name: "n" } : {}, {}))
     assert.equal(err.code, "need_sign_in", name)
   }
 })
@@ -347,26 +348,26 @@ test("tool execute：写操作带确认标记，Key 列表脱敏，redeem/update
   const claimDir = mkdtempSync(join(tmpdir(), "omniai-plugin-test-"))
   t.after(() => { try { rmSync(claimDir, { recursive: true, force: true }) } catch { /* 已清 */ } })
 
-  const keys = await plugin.tool.omniai_key_list.execute({}, {})
+  const keys = await plugin._internal.tools.omniai_key_list.execute({}, {})
   assert.equal(keys.count, 1)
   assert.equal(keys.keys[0].hasKey, true)
   assert.equal(JSON.stringify(keys).includes("sk-plaintext-0009"), false)
 
-  assert.equal(plugin.tool.omniai_redeem.needConfirm, true)
-  const redeem = await plugin.tool.omniai_redeem.execute({ code: "CARD-1", confirm: true }, { directory: claimDir })
+  assert.equal(plugin._internal.tools.omniai_redeem.needConfirm, true)
+  const redeem = await plugin._internal.tools.omniai_redeem.execute({ code: "CARD-1", confirm: true }, { directory: claimDir })
   assert.deepEqual(redeem, { ok: true, result: {}, balance: 12, concurrency: 3 })
   assert.deepEqual(calls[0], ["POST", "/api/v1/redeem", { code: "CARD-1" }])
 
-  assert.equal(plugin.tool.omniai_key_update.needConfirm, true)
+  assert.equal(plugin._internal.tools.omniai_key_update.needConfirm, true)
   // needConfirm 必须有真实闸门：未确认不得发出 PUT（第四轮 R4-T4 修复前此处无闸）。
-  const unconfirmed = await plugin.tool.omniai_key_update.execute({ id: 7, name: "renamed" }, {})
+  const unconfirmed = await plugin._internal.tools.omniai_key_update.execute({ id: 7, name: "renamed" }, {})
   assert.deepEqual(unconfirmed, { ok: false, needConfirm: true, message: "请明确 confirm:true 后再修改 Key" })
   assert.equal(calls.length, 1)
-  const updated = await plugin.tool.omniai_key_update.execute({ id: 7, name: "renamed", confirm: true }, {})
+  const updated = await plugin._internal.tools.omniai_key_update.execute({ id: 7, name: "renamed", confirm: true }, {})
   assert.deepEqual(updated, { ok: true, result: { ok: true } })
   assert.deepEqual(calls[1], ["PUT", "/api/v1/keys/7", { name: "renamed" }])
 
-  const bad = await rejectionOf(plugin.tool.omniai_key_update.execute({ id: 7 }, {}))
+  const bad = await rejectionOf(plugin._internal.tools.omniai_key_update.execute({ id: 7 }, {}))
   assert.equal(bad.code, "invalid_args")
 })
 

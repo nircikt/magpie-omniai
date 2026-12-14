@@ -119,7 +119,7 @@ test("r4 the checkin tool marks an in-flight claim ambiguous rather than a plain
   const plugin = await build(auth, f)
   const winner = plugin.auth.checkin(() => auth, {}, {})
   await sleep(150)
-  const out = await plugin.tool.omniai_checkin.execute({}, { directory: f.directory })
+  const out = await plugin._internal.tools.omniai_checkin.execute({}, { directory: f.directory })
   assert.equal(out.ok, false)
   assert.equal(out.ambiguous, true, `in-flight claim must be ambiguous, got ${JSON.stringify(out)}`)
   assert.equal(typeof out.message, "string")

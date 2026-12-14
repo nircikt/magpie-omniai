@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 — 2026-12-14
+
+精简掉 **MCP 工具**：插件不再返回 `tool` 钩子，magpie 不会为本插件注册 MCP server，任何 agent 都看不到 `omniai_*` 工具（`magpie plugin list` 的 tools 行、Library 的 MCP 条目随之消失）。
+
+保留不变：
+- provider、额度卡片、自动签到（`auth.checkin`）、模型目录、流式与错误映射；
+- provider 卡片面板（签到与兑换）继续工作：工具实现仍在包内，只由面板与离线测试调用（`_internal.tools`），不再经过 MCP。
+
+回归：插件测试新增「不返回 tool 钩子」断言；原 `plugin.tool` 覆盖全部改为 `plugin._internal.tools`（工具行为本身未改）。`npm test` 537/537、`npm run check` 全绿。
+
 ## 0.3.15 — 2026-12-13
 
 修**数据已经读到、文案却一直停在「正在读取签到状态…」**：0.3.13 为提升体感加的这行提示只在错误/超时路径被覆盖，成功路径没人清，于是日历、 基础额度、规则都渲染好了，底下那行还在「读取中」（用户截图实锤）。

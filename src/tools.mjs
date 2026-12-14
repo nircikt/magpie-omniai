@@ -1,4 +1,4 @@
-// 同包 tool 钩子：只读站点能力 + 少量确认型写操作。凭据复用本插件 getAuth；
+// 包内工具表（0.4.0 起仅面板可用，不对 agent 暴露）：只读站点能力 + 少量确认型写操作。凭据复用本插件 getAuth；
 // HTTP 出口复用宿主注入 fetch；ctx.abort/opts.signal 一律透传。
 // 端点是 Sub2API 用户面（JWT，/api/v1）和网关（Key，/v1）；错误信息绝不 String(object)。
 import { API, BASE } from "./provider.mjs"

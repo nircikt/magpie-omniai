@@ -240,7 +240,7 @@ test("G6 取消：claim 中途 abort，host hook 与 tool 都上抛 AbortError�
   const c2 = { posts: 0 }
   const p2 = await OmniAIPlugin({ getAuth: () => auth, account: "a4-g6t" }, { fetch: mkFetch(ctrl2, c2), checkinDirectory: toolDir })
   setTimeout(() => ctrl2.abort(), 50)
-  await assert.rejects(watchdog(p2.tool.omniai_checkin.execute({}, { abort: ctrl2.signal, directory: toolDir }), 3000, "G6 tool"), (e) => e?.name === "AbortError")
+  await assert.rejects(watchdog(p2._internal.tools.omniai_checkin.execute({}, { abort: ctrl2.signal, directory: toolDir }), 3000, "G6 tool"), (e) => e?.name === "AbortError")
   assert.ok(Object.keys(await waitForState(toolDir)).length, "tool 脱离后共享核心仍须落盘，防 after 清理后异步重建 tmp")
 })
 

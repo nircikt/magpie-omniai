@@ -4,15 +4,17 @@ import assert from "node:assert/strict"
 import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createCheckinRunner, stopAutoCheckin, accountKeyOf, lockKeyOf, statePath, readState, writeState } from "../src/scheduler.mjs"
-import { checkinStatus, claimCheckin } from "../src/checkin.mjs"
+import { createCheckinRunner, stopAutoCheckin, accountKeyOf, lockKeyOf, statePath, readState, writeState, nextBeijingMidnight } from "../src/scheduler.mjs"
+import { checkinStatus, claimCheckin, beijingDay } from "../src/checkin.mjs"
 import { resetSessionManager } from "../src/session-manager.mjs"
 import { OmniAIPlugin } from "../index.mjs"
 import { createTools } from "../src/tools.mjs"
 
-const DAY = "2026-12-13"
-const NOW = Date.parse("2026-12-13T02:00:00+08:00")
-const RESET = "2026-12-14T02:00:00+08:00"
+// 跟随真实时钟：插件内部的 runner 用 Date.now()，写死日期会让夹具与插件落在不同日桶，
+// 跨过那一天后「三通道共享一次领取」会被误判成双发（2026-12-14 实测 2 !== 1）。
+const NOW = Date.now()
+const DAY = beijingDay(NOW)
+const RESET = new Date(nextBeijingMidnight(NOW)).toISOString()
 const dirs = []
 function temp() { const dir = mkdtempSync(join(tmpdir(), "omniai-review-checkin-")); dirs.push(dir); return dir }
 after(() => {
@@ -128,7 +130,7 @@ test("review plugin tool/hook/scheduler share one claim under permanently pendin
   const plugin = await OmniAIPlugin({ getAuth: () => record }, { fetch: f.fetchImpl, checkinDirectory: f.directory })
   const runner = f.runner(record, { scope: "review-cross" })
   const [tool, hook, sch] = await Promise.all([
-    plugin.tool.omniai_checkin.execute({}, {}),
+    plugin._internal.tools.omniai_checkin.execute({}, {}),
     plugin.auth.checkin(() => record, {}, {}),
     runner.tick(),
   ])
@@ -138,7 +140,7 @@ test("review plugin tool/hook/scheduler share one claim under permanently pendin
   assert.ok(["claimed", "done"].includes(tool.result?.outcome))
   assert.ok(["claimed", "done"].includes(hook?.outcome))
   assert.ok(["claimed", "done"].includes(sch?.outcome))
-  const again = await plugin.tool.omniai_checkin.execute({}, {})
+  const again = await plugin._internal.tools.omniai_checkin.execute({}, {})
   assert.equal(again.ok, true, "已领的工具结论必须是成功 done，而非失败")
   assert.equal(again.result?.outcome, "done")
   assert.equal(f.calls.posts, 1)
@@ -149,7 +151,7 @@ test("review plugin tool reports backoff honestly as non-success without request
   const record = auth()
   writeState(statePath(f.directory), { [accountKeyOf(record)]: { lastOutcome: "failed", lastAttemptAt: Date.now(), nextAttemptAt: Date.now() + 3600_000 } })
   const plugin = await OmniAIPlugin({ getAuth: () => record }, { fetch: f.fetchImpl, checkinDirectory: f.directory })
-  const out = await plugin.tool.omniai_checkin.execute({}, {})
+  const out = await plugin._internal.tools.omniai_checkin.execute({}, {})
   assert.equal(out.ok, false, "退避窗口内不得把 skipped 包装成成功")
   assert.equal(out.result?.skipped, "not_due")
   assert.notEqual(out.result?.outcome, "done")
@@ -197,7 +199,7 @@ test("review plugin tool cancel detaches caller while shared core persists and i
     await plugin.auth.usage(() => record, {})
     const baseline = reads
     const ctrl = new AbortController()
-    const toolP = plugin.tool.omniai_checkin.execute({}, { abort: ctrl.signal })
+    const toolP = plugin._internal.tools.omniai_checkin.execute({}, { abort: ctrl.signal })
     toolP.catch(() => {})
     await started
     ctrl.abort()

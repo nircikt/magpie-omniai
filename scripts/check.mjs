@@ -89,12 +89,14 @@ try {
   const pm = await hooks.provider.models({ ...(declared ?? {}) }, { auth: { type: "api", key: "" } })
   check(pm && typeof pm === "object", "provider.models 未登录返回对象")
 
-  // tool 钩子：工具是 { description, args, execute } 形状（不是函数表）
-  const toolBag = hooks.tool ?? null
+  // 0.4.0：不返回 tool 钩子 —— magpie 不会为本插件开 MCP server，agent 看不到 omniai_* 工具。
+  check(hooks.tool === undefined, "不暴露 tool 钩子（无 MCP 工具）")
+  // 工具实现仍在包内，只给 provider 面板用；形状仍是 { description, args, execute }。
+  const toolBag = hooks._internal?.tools ?? null
   const toolNames = Object.keys(toolBag ?? {})
   const runnable = toolNames.filter((k) => typeof toolBag[k]?.execute === "function" || typeof toolBag[k]?.run === "function")
-  check(!!toolBag && typeof toolBag === "object" && toolNames.length >= 1, `tool 钩子存在且声明了工具（实际 ${toolNames.join(",") || "无"}）`)
-  check(toolNames.length > 0 && runnable.length === toolNames.length, `每个工具都有可执行入口（${runnable.length}/${toolNames.length}）`)
+  check(!!toolBag && typeof toolBag === "object" && toolNames.length >= 1, `面板内部工具表存在（实际 ${toolNames.join(",") || "无"}）`)
+  check(toolNames.length > 0 && runnable.length === toolNames.length, `每个内部工具都有可执行入口（${runnable.length}/${toolNames.length}）`)
 
   // 原生签到钩子：站点账号登录后在宿主侧自动签到（纯 Key 登录按契约返回 ineligible）
   check(typeof hooks.auth?.checkin === "function", "auth.checkin 钩子存在（自动签到）")
@@ -235,7 +237,7 @@ check(srcNames.includes("usage-key.mjs"), "src/usage-key.mjs 存在（纯 Key /v
 const checkinFiles = srcNames.filter((n) => n.endsWith(".mjs") && /checkin/i.test(n))
 check(checkinFiles.length >= 1, `src 下有 checkin 模块（实际 ${checkinFiles.join(",") || "无"}）`)
 check(srcNames.includes("credstore.mjs"), "src/credstore.mjs 存在（tool 凭据 plugin-auth.json 只读兜底）")
-check(srcNames.includes("tools.mjs"), "src/tools.mjs 存在（同包 tool 钩子）")
+check(srcNames.includes("tools.mjs"), "src/tools.mjs 存在（面板内部工具，不再暴露给 agent）")
 check(srcNames.includes("session.mjs"), "src/session.mjs 存在（JWT 续期/合并写回）")
 for (const name of ["browser-session.mjs", "leveldb.mjs", "scheduler.mjs"]) {
   check(srcNames.includes(name), `src/${name} 存在（会话导入与每日调度模块）`)
@@ -275,8 +277,8 @@ const docs = [
   [/auth\.checkin/, "README 写明 auth.checkin 自动签到"],
   [/ineligible/, "README 写明纯 Key 登录签到 ineligible"],
   [/CRLF/, "README 写明 SSE 兼容 CRLF 与 LF"],
-  [/\btools\b/i, "README 列出同包 tools"],
-  [/站点活动/, "README 写明站点活动覆盖"],
+  [/MCP/, "README 写明 MCP 工具已移除"],
+  [/仅面板可用/, "README 写明包内工具仅供面板使用"],
   [/magpie plugin add[\s\S]{0,400}?plugin login[\s\S]{0,400}?provider on/, "README 写明 安装 → 登录 → provider on 顺序"],
   [/npm test/, "README 写 npm test"],
   [/npm run check/, "README 写 npm run check"],
@@ -287,6 +289,7 @@ const docs = [
 ]
 for (const [re, label] of docs) check(re.test(readme), label)
 check(!/没有免登录额度端点|无额度端点|纯 ?Key[^\n。]{0,24}读不到额度/.test(readme), "README 不含过时「纯 Key 无额度端点」说法")
+check(!/同包 tools/.test(readme), "README 不再宣称同包 tools 对 agent 可用")
 check(!/\b\d{2,4}\s*项/.test(readme), "README 不硬编码条目数（改为动态统计）")
 check(!/全部功能(?:已)?完成|功能(?:已)?全部完成/.test(readme), "README 不宣称「全部功能完成」（未验证不写）")
 
