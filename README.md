@@ -2,7 +2,7 @@
 
 把 [sub.omniai.cc](https://sub.omniai.cc)（**Sub2API** 网关，站点版本 0.2.18）接进 magpie 的 provider 插件：用站点签发的 API Key 反代 `https://sub.omniai.cc/v1`，并补齐额度、自动签到、签到/兑换面板、模型目录与流式协议的完整契约。
 
-当前版本 **0.4.0**：不再向 agent 暴露 MCP 工具（不返回 `tool` 钩子），其余能力与 0.3.15 相同。
+当前版本 **0.4.1**：修复面板/目录走全局代理被站点地区封锁（`403 region_unavailable`）——`options.proxy="direct"` 让本插件所有 fetch（含进程内面板/工具）直连，与 provider `proxy=direct` 对齐；不再向 agent 暴露 MCP 工具（不返回 `tool` 钩子），其余能力与 0.3.15 相同。
 
 ## 0.4.0 的能力与限制一览
 

@@ -90,7 +90,16 @@ function normalizeCheckinResult(out) {
 }
 
 export const OmniAIPlugin = async (input, options) => {
-  const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
+  const baseFetch = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
+  // 直连路由（0.4.1）：宿主把 provider 的 proxy=direct 只用在 via.run 包裹的路径（目录/中继/额度），
+  // 面板回环服务与同包工具在进程内直接调 fetchImpl，落在 via 作用域外 → 仍走全局代理。
+  // 站点按出口地区封锁（403 region_unavailable）时全局代理出口被拒：目录 0 模型、面板签到误判
+  // ineligible、额度 degraded。options.proxy="direct" 时给本插件所有 fetch 显式 proxy:""（Bun 直连），
+  // 与 providers.json 的 provider proxy 对齐；非 direct 的代理 URL 原样透传；未设置则保持原行为。
+  const proxyRoute = options?.proxy
+  const fetchImpl = (proxyRoute === "direct" || (typeof proxyRoute === "string" && proxyRoute.trim()))
+    ? (input, init = {}) => baseFetch(input, { ...init, proxy: proxyRoute === "direct" ? "" : proxyRoute })
+    : baseFetch
   const client = input?.client
 
   // 账号存储键：每次 hook 执行动态取（宿主 keyFor 语义：有当前账号 scope 且 provider 匹配

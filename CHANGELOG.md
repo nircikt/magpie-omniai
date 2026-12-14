@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.1 — 2026-12-15
+
+修**面板/目录走全局代理被站点地区封锁**：sub.omniai.cc 按出口地区返回 `403 region_unavailable`
+（"Our services are currently unavailable in your region."，Cloudflare 美区出口实测）。宿主把
+provider 的 `proxy=direct` 只用在 `via.run` 包裹的路径（目录/中继/额度），而面板回环服务与同包工具
+在进程内直接调 `fetchImpl`，落在 `via` 作用域外 → 仍走全局代理。结果：目录 0 模型（GUI「添加模型/
+重新获取模型/测试模型」全灰、`provider test` 静默 exit 0 或 ✗ "can't be sent a test request"）、
+面板签到状态被误判 `ineligible`（「该账号无权使用站点签到」，立即签到禁用）、额度 degraded。
+
+修复：工厂中心 `fetchImpl` 包装 honoring `options.proxy`——`"direct"` 给本插件所有 fetch 显式
+`proxy:""`（Bun 直连，宿主 hop 见 `proxy in init` 即直连），代理 URL 原样透传，未设置保持原行为。
+目录/中继/额度/同包包工具/面板共用同一 `fetchImpl`，一处生效全路径覆盖。装机侧同时给 providers.json
+的 omniai 加 `proxy:"direct"`（宿主包裹路径）+ plugins.json options `proxy:"direct"`（进程内路径）。
+
+回归：新增 `tests/proxy-route.test.mjs` 6 条（direct 目录/工具/中继三路均注入空 proxy、未设置不注入
+proxy 键、代理 URL 透传、空白串等同未设置；单测清空 *_PROXY 对宿主代理环境免疫 AA1）。
+
 ## 0.4.0 — 2026-12-14
 
 精简掉 **MCP 工具**：插件不再返回 `tool` 钩子，magpie 不会为本插件注册 MCP server，任何 agent 都看不到 `omniai_*` 工具（`magpie plugin list` 的 tools 行、Library 的 MCP 条目随之消失）。
