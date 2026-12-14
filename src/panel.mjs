@@ -110,7 +110,9 @@ function publicWrite(result) {
   for (const k of ["ambiguous", "do_not_retry", "needConfirm", "submitted", "degraded"]) {
     const b = bool(result?.[k]); if (b !== null) out[k] = b
   }
-  const msg = safeText(result?.message); if (msg) out.message = msg
+  // 失败原因常在 result.result.message（如 not_due/region 封锁），顶层无 message 时回退读它，
+  // 否则面板只显示通用「未完成」，用户感知「点了没反应」（陷阱 #563 补记）。
+  const msg = safeText(result?.message) || safeText(result?.result?.message); if (msg) out.message = msg
   const r = plain(result?.result) ? result.result : null
   if (r) {
     const outcome = text(r.outcome); if (outcome) out.outcome = outcome

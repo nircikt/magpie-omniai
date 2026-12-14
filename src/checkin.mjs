@@ -176,6 +176,17 @@ function isPausedMessage(msg) {
   return /暂停|paused|DISABLED/i.test(s)
 }
 
+// 出口地区/地理封锁是网络出口属性，不是账号权限：归 transient failed（调度器短退避、不写
+// ineligibleDay），绝不误判 ineligible 把当天永久锁死且不自愈（陷阱 #563）。站点 body 形如
+// {error:{code:"region_unavailable",message:"Our services are currently unavailable in your region."}}。
+function regionBlocked(payload) {
+  const code = String(payload?.error?.code ?? payload?.code ?? "").toLowerCase()
+  if (code === "region_unavailable") return true
+  if (/region|geo|country/.test(code) && /unavail|block|restrict|forbid/.test(code)) return true
+  const msg = String(payload?.error?.message ?? payload?.message ?? payload?.msg ?? "")
+  return /unavailable in your (region|country)|not available in your (region|country)|region[_ ]unavailable|geo[_ ]?restrict/i.test(msg)
+}
+
 function isValidMonth(m) {
   return /^\d{4}-\d{2}$/.test(String(m ?? ""))
 }
@@ -207,6 +218,7 @@ export async function checkinStatus(fetchImpl, jwt, { signal, month } = {}) {
     const { res, payload } = await request(fetchImpl, url, { method: "GET", jwt: token, signal })
     if (res.status === 401) return authFailure(payload?.message)
     if (res.status === 403) {
+      if (regionBlocked(payload)) return failed("站点暂不可用：出口地区被限制（region_unavailable），请改用直连或稍后重试", 403)
       const msg = String(payload?.message ?? payload?.msg ?? "")
       if (isPausedMessage(msg)) {
         return { outcome: "inactive", message: redact(msg) || "签到已暂停，请稍后再试" }
@@ -278,6 +290,7 @@ export async function claimCheckin(fetchImpl, jwt, { signal } = {}) {
     const { res, payload } = await request(fetchImpl, CLAIM_URL, { method: "POST", jwt: token, signal })
     if (res.status === 401) return authFailure(payload?.message)
     if (res.status === 403) {
+      if (regionBlocked(payload)) return failed("站点暂不可用：出口地区被限制（region_unavailable），请改用直连或稍后重试", 403)
       const msg = String(payload?.message ?? payload?.msg ?? "")
       if (isPausedMessage(msg)) {
         return { outcome: "inactive", message: redact(msg) || "签到已暂停，请稍后再试" }

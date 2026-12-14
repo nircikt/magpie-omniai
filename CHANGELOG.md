@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.2 — 2026-12-15
+
+修两个签到反馈/状态 bug（陷阱 #563 补记）：
+
+1. **出口地区封锁误判 ineligible 把当天永久锁死**：站点 `403 region_unavailable`
+   （"Our services are currently unavailable in your region."）是网络出口属性，不是账号权限。
+   旧版 `checkinStatus`/`claimCheckin` 把非暂停的 403 一律归 `ineligible`，调度器据此写
+   `ineligibleDay` + 退避到次日零点 → `isDue` 当天拒发 → 手动签到 `not_due`/failed，且 never
+   重读站点状态、不自愈。新增 `regionBlocked()`（认 `error.code`/`code` 的 region/geo/country
+   封锁码与 "unavailable in your region" 文案），命中归 transient `failed`（调度器短退避、不写
+   ineligibleDay）。真 403（账号无资格）仍 ineligible、暂停仍 inactive，语义不变。
+
+2. **面板失败「点了没反应」**：`publicWrite` 只读顶层 `result.message`，而失败原因常在
+   `result.result.message`（如 not_due/地区封锁）→ 面板只显示通用「未完成」。改为顶层无 message
+   时回退读 `result.result.message`，失败有可读原因。
+
+回归：新增 `tests/region-checkin.test.mjs` 7 条（status/claim 地区 403 归 failed、仅凭 message 也识别、
+真 403 仍 ineligible/暂停仍 inactive、调度器端到端地区 403 不写 ineligibleDay 且短退避、真 ineligible
+仍写 ineligibleDay 对照、面板 publicWrite 回退读嵌套 message）。
+
 ## 0.4.1 — 2026-12-15
 
 修**面板/目录走全局代理被站点地区封锁**：sub.omniai.cc 按出口地区返回 `403 region_unavailable`
