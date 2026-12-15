@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.3 — 2026-12-16
+
+文档精简：README 参照 magpie-workbuddy 的简洁风格重写，从多张能力/站点/错误映射长表
+收敛为「简介 + 安装顺序 + 登录三选一 + 能力一段 + Plugin options + 开发/发布」六段。
+保留 `npm run check` 逐项断言的全部事实（Responses-only、`/v1/usage`、`auth.checkin`、
+纯 Key `ineligible`、CRLF、MCP 已移除、包内工具仅面板可用、安装→登录→provider on 顺序、
+`autoCheckin`、`omniai_redeem_history`、版本号与验证命令），不改任何运行时行为。
+
 ## 0.4.2 — 2026-12-15
 
 修两个签到反馈/状态 bug（陷阱 #563 补记）：
